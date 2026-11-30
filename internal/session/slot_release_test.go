@@ -32,8 +32,9 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 
 // dispatcherConn is one websocket the fake dispatcher accepted.
 type dispatcherConn struct {
-	hostname string     // X-Hostname the client dialled with (carries "-inst-N")
-	gone     chan error // the server-side read error once the client side is gone
+	hostname string      // X-Hostname the client dialled with (carries "-inst-N")
+	gone     chan error  // the server-side read error once the client side is gone
+	texts    chan string // unwrapped text messages the client sent, in order
 }
 
 // fakeDispatcher is an httptest EdgeView dispatcher. Probe requests get a 404
@@ -64,16 +65,26 @@ func newFakeTunnelDispatcher(t *testing.T, onConn func(n int, c *websocket.Conn)
 		idx := n
 		n++
 		mu.Unlock()
-		dc := &dispatcherConn{hostname: r.Header.Get("X-Hostname"), gone: make(chan error, 1)}
+		dc := &dispatcherConn{hostname: r.Header.Get("X-Hostname"), gone: make(chan error, 1), texts: make(chan string, 16)}
 		d.conns <- dc
 		if onConn != nil && !onConn(idx, c) {
 			return // handler dropped the connection itself
 		}
-		// Never send anything; just notice when the client leaves.
+		// Never send anything; record the client's text messages and notice
+		// when it leaves.
 		for {
-			if _, _, err := c.ReadMessage(); err != nil {
+			mt, msg, err := c.ReadMessage()
+			if err != nil {
 				dc.gone <- err
 				return
+			}
+			if mt == websocket.TextMessage {
+				if payload, err := unwrapMessage(msg, slotTestKey, false); err == nil {
+					select {
+					case dc.texts <- string(payload):
+					default:
+					}
+				}
 			}
 		}
 	}))
@@ -169,6 +180,32 @@ func TestCloseTunnelClosesDispatcherWebsocket(t *testing.T) {
 		t.Errorf("dispatcher saw %v, want a normal close frame", err)
 	}
 	waitPortReleased(t, addr, time.Second)
+}
+
+// The dispatcher never tells the device its client left, so EVE keeps the
+// slot's TCP server running and swallows the next client's tcp command
+// tearing it down. Closing a tunnel must send +++tcpDone+++ first, as EVE's
+// and zedcloud's clients do.
+func TestCloseTunnelSendsTCPDoneBeforeClosing(t *testing.T) {
+	d := newFakeTunnelDispatcher(t, nil)
+	m := NewManager()
+	tunnel, dc, _ := openTestTunnel(t, m, d, 1)
+
+	if err := m.CloseTunnel(tunnel.ID); err != nil {
+		t.Fatalf("CloseTunnel: %v", err)
+	}
+	err := dc.waitGone(t, time.Second)
+	if !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+		t.Errorf("dispatcher saw %v, want a normal close frame", err)
+	}
+	// texts is filled before the read that saw the close, so it is complete.
+	var got []string
+	for len(dc.texts) > 0 {
+		got = append(got, <-dc.texts)
+	}
+	if len(got) == 0 || got[len(got)-1] != tcpDoneMessage {
+		t.Errorf("text messages before close = %q, want the last to be %q", got, tcpDoneMessage)
+	}
 }
 
 func TestFailTunnelClosesDispatcherWebsocket(t *testing.T) {

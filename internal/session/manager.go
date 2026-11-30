@@ -303,14 +303,38 @@ func (m *Manager) closeTunnelWS(tunnel *Tunnel) {
 	if tunnel.wsConn == nil {
 		return
 	}
-	// The close frame tells the dispatcher we are leaving on purpose.
-	fmt.Printf("TUNNEL[%s] Sending WebSocket close frame for graceful shutdown\n", tunnel.ID)
-	closeMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "client closing tunnel")
-	tunnel.wsConn.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
+	var key string
+	var enc bool
+	if tunnel.config != nil {
+		key, enc = tunnel.config.Key, tunnel.config.Enc
+	}
+	fmt.Printf("TUNNEL[%s] Sending tcpDone and WebSocket close frame for graceful shutdown\n", tunnel.ID)
+	closeWithTCPDone(tunnel.wsConn, key, enc, "client closing tunnel")
+}
+
+// tcpDoneMessage ends the device's TCP proxy session. EVE's edgeview server
+// keeps its TCP server for a slot running until a client text message arrives
+// (or 30 min idle): the dispatcher never tells the device that its client
+// left. Without it the next client on that slot has its tcp/<target> command
+// swallowed tearing the stale server down, and waits out the setup timeout.
+// EVE's and zedcloud's own clients send it before leaving (tcpClientSendDone).
+const tcpDoneMessage = "+++tcpDone+++"
+
+// closeWithTCPDone gracefully ends a websocket whose tcp/<target> command the
+// device accepted: tcpDone for the device, then a close frame so the
+// dispatcher frees the slot at once, then the forceful close. The caller must
+// hold whatever serialises writes on conn.
+func closeWithTCPDone(conn *websocket.Conn, key string, enc bool, reason string) {
+	conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if key != "" {
+		_ = sendWrappedMessage(conn, []byte(tcpDoneMessage), key, websocket.TextMessage, enc)
+	}
+	closeMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason)
+	conn.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
 	// Give the dispatcher time to process the close frame before the
 	// forceful close.
 	time.Sleep(100 * time.Millisecond)
-	tunnel.wsConn.Close()
+	conn.Close()
 }
 
 // RegisterTunnel stores a new tunnel in the registry
@@ -978,7 +1002,9 @@ func (m *Manager) raceBatch(ctx context.Context, config *zededa.SessionConfig, b
 					for j := 0; j < remaining; j++ {
 						sr := <-results
 						if sr.err == nil && sr.wsConn != nil {
-							sr.wsConn.Close()
+							// The device set this probe's TCP server up: end it,
+							// or that slot's next client loses its first command.
+							closeWithTCPDone(sr.wsConn, config.Key, config.Enc, "probe lost the race")
 						}
 					}
 				}()
@@ -1940,7 +1966,7 @@ func (m *Manager) attemptTunnelReconnect(ctx context.Context, tunnel *Tunnel) bo
 		// The tunnel may have been closed while we were dialling; don't
 		// leave the fresh websocket holding an instance slot.
 		if ctx.Err() != nil {
-			wsConn.Close()
+			closeWithTCPDone(wsConn, tunnel.config.Key, tunnel.config.Enc, "tunnel closed during reconnect")
 			fmt.Printf("TUNNEL[%s] Reconnect abandoned: tunnel closed\n", tunnel.ID)
 			return false
 		}
