@@ -49,10 +49,13 @@ type Tunnel struct {
 	TargetPort int
 	LocalPort  int
 	Type       string // "SSH", "VNC", "TCP"
-	CreatedAt  time.Time
-	Cancel     context.CancelFunc
-	Status     string
-	Error      string
+	// Protocol is the proxy protocol the tunnel was created with ("ssh",
+	// "vnc", "vnc-tcp", "tcp"); reuse matches on it (see ReuseTunnel).
+	Protocol  string
+	CreatedAt time.Time
+	Cancel    context.CancelFunc
+	Status    string
+	Error     string
 
 	// Shared WebSocket connection for all TCP clients (reference client architecture)
 	wsConn *websocket.Conn
@@ -68,15 +71,15 @@ type Tunnel struct {
 	// creation and never changed. A tunnel from an older (re-minted) token
 	// never claims a slot of the current one (see slotHolders).
 	token string
-	// activeClients counts the local clients (TCP connections or VNC
-	// websockets) attached right now; see clientAttached.
-	clientsMu     sync.Mutex
-	activeClients int
-	clientIP      string // Client endpoint IP from EdgeView
-	config        *zededa.SessionConfig
-	channels      map[uint16]chan []byte // ChanNum -> channel for incoming data
-	channelMu     sync.RWMutex
-	nextChan      uint32 // Atomic counter for channel allocation
+	// Lifecycle: attached local clients and the auto-close / idle-timeout
+	// schedule; see lifecycle.go. Lock order is tunnelMu → lifeMu.
+	lifeMu    sync.Mutex
+	life      tunnelLife
+	clientIP  string // Client endpoint IP from EdgeView
+	config    *zededa.SessionConfig
+	channels  map[uint16]chan []byte // ChanNum -> channel for incoming data
+	channelMu sync.RWMutex
+	nextChan  uint32 // Atomic counter for channel allocation
 
 	// Stats (Atomic)
 	bytesSent     int64
@@ -129,15 +132,25 @@ type Manager struct {
 	hashForms hashFormCache
 	// probeClient sends dispatcher probes; nil uses defaultProbeClient.
 	probeClient *http.Client
+
+	// Tunnel lifecycle timings (see lifecycle.go). The overrides replace the
+	// auto-close grace / never-connected window when > 0 (tests); idleTimeout
+	// is the idle timeout in nanoseconds (0 = never), DefaultIdleTimeout
+	// unless a test changes it.
+	autoCloseGraceOverride atomic.Int64
+	neverConnectedOverride atomic.Int64
+	idleTimeout            atomic.Int64
 }
 
 func NewManager() *Manager {
-	return &Manager{
+	m := &Manager{
 		sessions:        make(map[string]*CachedSession),
 		tunnels:         make(map[string]*Tunnel),
 		collectJobs:     make(map[string]*CollectInfoJob),
 		composeDiagJobs: make(map[string]*ComposeDiagnosticsJob),
 	}
+	m.idleTimeout.Store(int64(DefaultIdleTimeout))
+	return m
 }
 
 // GetCachedSession retrieves a cached session if it exists and is valid
@@ -296,32 +309,6 @@ func (t *Tunnel) setInstID(inst int) {
 	t.instID.Store(int32(inst))
 }
 
-// ActiveClients returns how many local clients are attached to the tunnel.
-func (t *Tunnel) ActiveClients() int {
-	t.clientsMu.Lock()
-	defer t.clientsMu.Unlock()
-	return t.activeClients
-}
-
-// clientAttached counts a local client attaching to the tunnel. Both accept
-// paths (tunnelAcceptLoop, handleWSClient) call it synchronously, before the
-// client's handler goroutine starts; handleSharedTunnelConnection counts the
-// client out with clientDetached when it ends.
-func (t *Tunnel) clientAttached() {
-	t.clientsMu.Lock()
-	t.activeClients++
-	t.clientsMu.Unlock()
-}
-
-// clientDetached counts a local client leaving the tunnel.
-func (t *Tunnel) clientDetached() {
-	t.clientsMu.Lock()
-	if t.activeClients > 0 {
-		t.activeClients--
-	}
-	t.clientsMu.Unlock()
-}
-
 // TargetHostPort splits the tunnel's "host:port" TargetIP (IPv6 hosts are
 // not bracketed); TargetPort, when set, overrides the parsed port.
 func (t *Tunnel) TargetHostPort() (string, int) {
@@ -387,11 +374,13 @@ func closeWithTCPDone(conn *websocket.Conn, key string, enc bool, reason string)
 	conn.Close()
 }
 
-// RegisterTunnel stores a new tunnel in the registry
+// RegisterTunnel stores a new tunnel in the registry and starts its
+// lifecycle tracking (auto-close / idle timeout; see lifecycle.go).
 func (m *Manager) RegisterTunnel(tunnel *Tunnel) {
 	m.tunnelMu.Lock()
-	defer m.tunnelMu.Unlock()
 	m.tunnels[tunnel.ID] = tunnel
+	m.tunnelMu.Unlock()
+	m.armLifecycle(tunnel)
 }
 
 // FailTunnel marks an existing tunnel as failed and records the error message.
@@ -403,7 +392,8 @@ func (m *Manager) RegisterTunnel(tunnel *Tunnel) {
 func (m *Manager) FailTunnel(tunnelID string, err error) {
 	m.tunnelMu.Lock()
 	var cancel context.CancelFunc
-	if tunnel, exists := m.tunnels[tunnelID]; exists {
+	tunnel, exists := m.tunnels[tunnelID]
+	if exists {
 		tunnel.Status = "failed"
 		if err != nil {
 			tunnel.Error = err.Error()
@@ -416,6 +406,11 @@ func (m *Manager) FailTunnel(tunnelID string, err error) {
 
 	if cancel != nil {
 		cancel()
+	}
+	// A failed tunnel stays listed for the UI but no longer holds a slot:
+	// stop its auto-close / idle-timeout timer.
+	if exists {
+		m.disarmLifecycle(tunnel)
 	}
 
 	m.clearCachedPortForTunnel(tunnelID)
@@ -462,6 +457,7 @@ func (m *Manager) CloseTunnel(tunnelID string) error {
 	delete(m.tunnels, tunnelID)
 	m.tunnelMu.Unlock()
 
+	m.disarmLifecycle(tunnel)
 	m.clearCachedPortForTunnel(tunnelID)
 	fmt.Printf("DEBUG: Closed tunnel %s (localhost:%d)\n", tunnelID, localPort)
 	return nil
@@ -691,6 +687,7 @@ func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, 
 		TargetIP:  target,
 		LocalPort: localPort,
 		Type:      strings.ToUpper(protocol),
+		Protocol:  strings.ToLower(protocol),
 		CreatedAt: time.Now(),
 		Cancel:    cancel,
 		Status:    "active",
@@ -703,6 +700,11 @@ func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, 
 	}
 	if config != nil {
 		tunnel.token = config.Token
+	}
+	// vnc-tcp routes through the TCP accept loop but needs the VNC init
+	// packet. Set before registering: ReuseTunnel reads it.
+	if protocol == "vnc-tcp" {
+		tunnel.Type = "VNC"
 	}
 	tunnel.setInstID(instID)
 	infof(tunnelID, "tunnel to %s holds EdgeView instance slot %d", target, instID)
@@ -747,10 +749,6 @@ func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, 
 			server.Close()
 		}()
 	} else {
-		// vnc-tcp routes through the TCP accept loop but needs the VNC init packet.
-		if protocol == "vnc-tcp" {
-			tunnel.Type = "VNC"
-		}
 		go m.tunnelAcceptLoop(tunnelCtx, listener, tunnel)
 	}
 
