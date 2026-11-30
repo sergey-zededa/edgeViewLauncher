@@ -25,10 +25,13 @@ Frontend (React + Vite) — frontend/
   src/App.jsx: main UI — clusters, devices, tunnels, settings
   src/tauriAPI.js: wraps all Tauri invoke() calls
   src/components/TerminalView.jsx: xterm.js terminal over WebSocket
-  src/components/VncViewer.jsx: noVNC embedded viewer (overlay in main window)
-  vnc.html: standalone VNC window (separate Vite entry point, NOT in src/)
-  ⚠️  vnc.html imports noVNC independently from VncViewer.jsx — both
-     must be kept in sync for any dependency or import changes.
+  vnc.html: standalone VNC window — the only VNC viewer in use (separate
+     Vite entry point, NOT in src/). Its pure helpers live in src/vnc/
+     (viewport sizing/scaling, local-clipboard paste as keystrokes,
+     tunnel-gone check) with Vitest tests; keep logic there, not inline.
+  src/components/VncViewer.jsx: unused — imported nowhere (it is not an
+     overlay in the main window). It imports noVNC on its own, so if it is
+     ever revived, keep its noVNC usage in sync with vnc.html.
 
 Go Backend (sidecar) — cmd/edgeview-backend/
   http-server.go: HTTP routes and WebSocket SSH terminal handler
@@ -106,6 +109,7 @@ Defined in `cmd/edgeview-backend/http-server.go`:
 - `POST /api/connect` — initialize EdgeView session, start SSH proxy
 - `POST /api/start-tunnel` — create TCP tunnel to device IP:port
 - `DELETE /api/tunnel/{id}` — close a tunnel
+- `GET /api/tunnels` — active tunnels; `Type` is `SSH`/`VNC`/`TCP`, `Protocol` the protocol it was started with (`vnc` = WebSocket for the built-in viewer, `vnc-tcp` = raw TCP for an external viewer)
 - `POST /api/device-info` — `{nodeId, nodeName?}`: normalized EVE version, uptime/boot time, last reboot, CPU/memory/storage and per-app workloads for the details "Device" panel (`internal/zededa/deviceinfo.go`, `cmd/edgeview-backend/device_info.go`); cloud read, works offline, tolerant of proto field casing (CPU `Utilization` is percent of total capacity, 1-hour average; EVE scales by CPU count)
 - `POST /api/remove-ssh-key` — remove one authorized SSH key from the device (`{nodeId, fingerprint}` for a key, `{nodeId, raw}` for an unparseable line); cloud-config, works offline
 - `GET /api/ssh/term?port=<port>` — WebSocket endpoint for SSH terminal

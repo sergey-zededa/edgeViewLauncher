@@ -402,6 +402,49 @@ describe('App configuration and tunnels', () => {
     expect(withinSection.getByText('VNC')).toBeInTheDocument();
     expect(withinSection.getByText(/localhost:6000/)).toBeInTheDocument();
     expect(withinSection.getByText(/TX: 0 B/)).toBeInTheDocument();
+
+    // A 'vnc' tunnel is a WebSocket server: only the built-in viewer can use it.
+    expect(withinSection.getByTitle('Open Built-in VNC Viewer')).toBeInTheDocument();
+    expect(withinSection.queryByTitle('Open External VNC Viewer')).not.toBeInTheDocument();
+  });
+
+  it('a vnc-tcp tunnel row offers only the external VNC viewer', async () => {
+    const validToken = `ENT1234:${'A'.repeat(171)}`;
+    const config = {
+      baseUrl: 'https://cluster.example',
+      apiToken: validToken,
+      clusters: [{ name: 'Prod', baseUrl: 'https://cluster.example', apiToken: validToken }],
+      activeCluster: 'Prod',
+      recentDevices: [],
+    };
+    electronAPI.GetSettings.mockResolvedValue(config);
+    electronAPI.SecureStorageGetSettings.mockResolvedValue(config);
+    const node = { id: 'node-1', name: 'Node 1', status: 'online', project: 'proj-1' };
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node], [{ id: 'proj-1', name: 'Project 1' }]));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([
+      { name: 'App 1', vncPort: 5900, ips: ['10.0.0.1'], pid: 1234, status: 'RUN_STATE_ONLINE' },
+    ]));
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled', expiry: Math.floor(Date.now() / 1000) + 3600 });
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('Node 1'));
+    await screen.findByText('Running Applications');
+
+    const appRow = screen.getByText('App 1').closest('.service-item');
+    fireEvent.click(within(appRow).getByRole('button', { name: /\bconnect\b/i }));
+    fireEvent.click((await screen.findByText('Launch VNC')).closest('.option-btn'));
+    fireEvent.click(await screen.findByText('Use External Client'));
+
+    await waitFor(() => {
+      expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc-tcp');
+    });
+
+    const section = (await screen.findByText('Active Tunnels')).closest('.active-tunnels-section');
+    await waitFor(() => {
+      expect(within(section).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    });
+    expect(within(section).queryByTitle('Open Built-in VNC Viewer')).not.toBeInTheDocument();
   });
 
   it('renders Activity Log section when a node is selected', async () => {
@@ -1609,6 +1652,67 @@ describe('Status bar and global tunnels', () => {
 
     // The active-tunnel set stays empty (matches the baseline), so no tray churn.
     expect(electronAPI.EmitTunnelsChanged).not.toHaveBeenCalled();
+  });
+
+  it('polled VNC tunnel rows offer only the viewer their protocol supports', async () => {
+    electronAPI.GetSettings.mockResolvedValue(configWithToken);
+    electronAPI.SecureStorageGetSettings.mockResolvedValue(configWithToken);
+
+    const node = { id: 'node-1', name: 'Node 1', status: 'online', project: 'proj-1' };
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node], [{ id: 'proj-1', name: 'Project 1' }]));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([]));
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled' });
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+
+    electronAPI.ListTunnels.mockResolvedValue([
+      // Plain TCP tunnel to a VNC port: raw TCP, external viewer only.
+      {
+        ID: 'tun-tcp', NodeID: 'node-1', NodeName: 'Node 1', Type: 'TCP',
+        TargetIP: '10.0.0.1:5900', LocalPort: 6001, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+      // Backend "VNC" is either vnc or vnc-tcp; Protocol tells them apart.
+      {
+        ID: 'tun-vnc', NodeID: 'node-1', NodeName: 'Node 1', Type: 'VNC', Protocol: 'vnc',
+        TargetIP: '10.0.0.1:5901', LocalPort: 6002, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+      {
+        ID: 'tun-vnc-tcp', NodeID: 'node-1', NodeName: 'Node 1', Type: 'VNC', Protocol: 'vnc-tcp',
+        TargetIP: '10.0.0.1:5902', LocalPort: 6003, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+      // No Protocol (can't tell): both viewers, as before.
+      {
+        ID: 'tun-unknown', NodeID: 'node-1', NodeName: 'Node 1', Type: 'VNC',
+        TargetIP: '10.0.0.1:5903', LocalPort: 6004, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+    ]);
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('Node 1'));
+    await screen.findByText('Running Applications');
+
+    const rowFor = async (port) =>
+      (await screen.findAllByText(`localhost:${port}`, { selector: 'code' }))[0].closest('.tunnel-item');
+
+    const tcpRow = await rowFor(6001);
+    expect(tcpRow).not.toBeNull();
+    expect(within(tcpRow).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    expect(within(tcpRow).queryByTitle('Open Built-in VNC Viewer')).not.toBeInTheDocument();
+
+    const vncRow = await rowFor(6002);
+    expect(within(vncRow).getByTitle('Open Built-in VNC Viewer')).toBeInTheDocument();
+    expect(within(vncRow).queryByTitle('Open External VNC Viewer')).not.toBeInTheDocument();
+
+    const vncTcpRow = await rowFor(6003);
+    expect(within(vncTcpRow).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    expect(within(vncTcpRow).queryByTitle('Open Built-in VNC Viewer')).not.toBeInTheDocument();
+
+    const unknownRow = await rowFor(6004);
+    expect(within(unknownRow).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    expect(within(unknownRow).getByTitle('Open Built-in VNC Viewer')).toBeInTheDocument();
   });
 
   it('clicking Hide All Tunnels dismisses the panel', async () => {

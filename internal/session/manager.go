@@ -48,10 +48,14 @@ type Tunnel struct {
 	TargetPort int
 	LocalPort  int
 	Type       string // "SSH", "VNC", "TCP"
-	CreatedAt  time.Time
-	Cancel     context.CancelFunc
-	Status     string
-	Error      string
+	// Protocol is what the tunnel was started with ("vnc", "vnc-tcp", "tcp",
+	// ...). Type can't tell vnc (WebSocket, built-in viewer) from vnc-tcp
+	// (raw TCP, external viewer); empty for tunnels not started by StartTunnel.
+	Protocol  string
+	CreatedAt time.Time
+	Cancel    context.CancelFunc
+	Status    string
+	Error     string
 
 	// Shared WebSocket connection for all TCP clients (reference client architecture)
 	wsConn    *websocket.Conn
@@ -533,6 +537,7 @@ func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, 
 		TargetIP:  target,
 		LocalPort: localPort,
 		Type:      strings.ToUpper(protocol),
+		Protocol:  strings.ToLower(protocol),
 		CreatedAt: time.Now(),
 		Cancel:    cancel,
 		Status:    "active",

@@ -870,6 +870,7 @@ type TunnelInfo struct {
 	NodeName      string    `json:"NodeName,omitempty"`
 	ProjectID     string    `json:"ProjectID,omitempty"`
 	Type          string    `json:"Type"`
+	Protocol      string    `json:"Protocol,omitempty"` // "vnc" (WebSocket) vs "vnc-tcp" (raw TCP), etc.
 	TargetIP      string    `json:"TargetIP"`
 	LocalPort     int       `json:"LocalPort"`
 	CreatedAt     time.Time `json:"CreatedAt"`
@@ -904,6 +905,7 @@ func (s *HTTPServer) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 			NodeName:      name,
 			ProjectID:     projectID,
 			Type:          t.Type,
+			Protocol:      t.Protocol,
 			TargetIP:      t.TargetIP,
 			LocalPort:     t.LocalPort,
 			CreatedAt:     t.CreatedAt,
