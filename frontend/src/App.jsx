@@ -17,6 +17,7 @@ import TokenGuide from './components/TokenGuide';
 import TokenField from './components/TokenField';
 import { DeviceListSkeleton, ServicesListSkeleton, SshDetailsSkeleton } from './components/Skeleton';
 import { formatStatus, statusClass, isInteractive } from './utils/status';
+import { sessionsCounterText, sessionsTooltipText, tunnelSlotText, ourSlotCount } from './utils/edgeViewSlots';
 import './App.css';
 
 // Simple component to display version info
@@ -617,6 +618,7 @@ function App() {
   const [expandedServiceContainers, setExpandedServiceContainers] = useState({});
   const [highlightTunnels, setHighlightTunnels] = useState(false);
   const [showDisconnectConfirm, setShowDisconnectConfirm] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
   // A Connect or Disconnect request is in flight: the toggle is disabled so a
   // second click can't fire a duplicate controller call.
   const [edgeViewToggleBusy, setEdgeViewToggleBusy] = useState(false);
@@ -973,6 +975,8 @@ function App() {
             lastRecoveryAt: t.LastRecovery?.At ? new Date(t.LastRecovery.At).getTime() : 0,
             lastRecoveryReason: t.LastRecovery?.Reason || '',
             lastRecoveryDetail: t.LastRecovery?.Detail || '',
+            instId: typeof t.InstID === 'number' ? t.InstID : null,
+            activeClients: typeof t.ActiveClients === 'number' ? t.ActiveClients : null,
           };
         });
 
@@ -1110,6 +1114,8 @@ function App() {
             lastRecoveryAt: t.LastRecovery?.At ? new Date(t.LastRecovery.At).getTime() : 0,
             lastRecoveryReason: t.LastRecovery?.Reason || '',
             lastRecoveryDetail: t.LastRecovery?.Detail || '',
+            instId: typeof t.InstID === 'number' ? t.InstID : null,
+            activeClients: typeof t.ActiveClients === 'number' ? t.ActiveClients : null,
           };
         });
 
@@ -1569,17 +1575,10 @@ function App() {
       ? edgeViewSessions.slots.some(sl => sl.state !== 'unknown')
       : edgeViewSessions.unknown < edgeViewSessions.maxSessions));
   const sessionsLabel = sessionsKnown
-    ? `${edgeViewSessions.inUse} / ${edgeViewSessions.maxSessions} in use`
+    ? sessionsCounterText(edgeViewSessions)
     : (sshStatus?.maxSessions > 0 ? String(sshStatus.maxSessions) : null);
   const sessionsTooltip = sessionsKnown
-    ? ['Sessions in use by any client (this launcher, ZEDEDA UI, edgeview CLI), out of the EdgeView policy maximum.', '',
-      ...(edgeViewSessions.slots || []).map(sl => {
-        const what = sl.state === 'busy' ? (sl.ours ? 'in use (this launcher)' : 'in use')
-          : sl.state === 'free' ? 'free'
-            : sl.state === 'offline' ? 'device not connected'
-              : 'unknown';
-        return `Slot ${sl.inst}: ${what}`;
-      })].join('\n')
+    ? sessionsTooltipText(edgeViewSessions)
     : 'Maximum concurrent EdgeView sessions, set by the project or edge-node EdgeView policy.';
 
   // State for time format preference
@@ -4684,6 +4683,11 @@ Do you want to try connecting anyway?`)) {
                             <span className="divider">|</span>
                             <span title="Bytes Received">RX: {formatBytes(tunnel.bytesReceived)}</span>
                           </span>
+                          {tunnelSlotText(tunnel) && (
+                            <span className="tunnel-slot-info" title={TUNNEL_SLOT_HINT}>
+                              {tunnelSlotText(tunnel)}
+                            </span>
+                          )}
                         </div>
                       </div>
                       <div className="tunnel-actions">
@@ -4837,6 +4841,11 @@ Do you want to try connecting anyway?`)) {
                             <span className="divider">|</span>
                             <span title="Bytes Received">RX: {formatBytes(tunnel.bytesReceived)}</span>
                           </span>
+                          {tunnelSlotText(tunnel) && (
+                            <span className="tunnel-slot-info" title={TUNNEL_SLOT_HINT}>
+                              {tunnelSlotText(tunnel)}
+                            </span>
+                          )}
                         </div>
                       </div>
                       <div className="tunnel-actions">
@@ -5086,7 +5095,7 @@ Do you want to try connecting anyway?`)) {
                               <button
                                 className="inline-icon-btn"
                                 title={!isDeviceOnline ? "Device is offline" : "Restart EdgeView session"}
-                                onClick={handleResetEdgeView}
+                                onClick={() => setShowResetConfirm(true)}
                                 disabled={!isDeviceOnline}
                                 style={{ opacity: isDeviceOnline ? 1 : 0.5 }}
                               >
@@ -6353,6 +6362,50 @@ Do you want to try connecting anyway?`)) {
             }
 
             {
+              showResetConfirm && selectedNode && (() => {
+                const ownTunnels = activeTunnels.filter(t => t.nodeId === selectedNode.id && t.status !== 'failed').length;
+                const inUse = sessionsKnown ? edgeViewSessions.inUse : null;
+                const ours = sessionsKnown ? ourSlotCount(edgeViewSessions) : ownTunnels;
+                return (
+                  <Modal
+                    title="Reset EdgeView"
+                    isOpen={showResetConfirm}
+                    onDismiss={() => setShowResetConfirm(false)}
+                    size="small"
+                    footer={
+                      <>
+                        <Button variant="secondary" onClick={() => setShowResetConfirm(false)}>
+                          Cancel
+                        </Button>
+                        <Button
+                          variant="danger"
+                          icon={<RefreshCw size={14} />}
+                          onClick={() => { setShowResetConfirm(false); handleResetEdgeView(); }}
+                        >
+                          Reset EdgeView
+                        </Button>
+                      </>
+                    }
+                  >
+                    <p style={{ margin: 0, fontSize: '13px', lineHeight: 1.5 }}>
+                      This restarts EdgeView on <strong>{selectedNode.name}</strong> and drops <strong>all</strong> of
+                      its EdgeView sessions, including other users' sessions and the ZEDEDA web console, not just this launcher's.
+                    </p>
+                    <p style={{ margin: '8px 0 0', fontSize: '13px', lineHeight: 1.5 }} data-testid="reset-edgeview-counts">
+                      {inUse !== null
+                        ? <>{inUse} session{inUse === 1 ? '' : 's'} in use right now; {ours === 0 ? 'none' : ours} of them {ours === 1 ? 'is' : 'are'} this launcher's tunnel{ours === 1 ? '' : 's'}.</>
+                        : <>This launcher has {ownTunnels} open tunnel{ownTunnels === 1 ? '' : 's'} on this device.</>}
+                    </p>
+                    <p style={{ margin: '8px 0 0', fontSize: '13px', lineHeight: 1.5, color: 'var(--text-secondary)' }}>
+                      The launcher can't reset a single VM's session or disconnect another user's session.
+                      To free only your own slots, close your tunnels instead.
+                    </p>
+                  </Modal>
+                );
+              })()
+            }
+
+            {
               tcpTunnelConfig && (
                 <Modal
                   title="Start TCP Tunnel"
@@ -6693,6 +6746,8 @@ Do you want to try connecting anyway?`)) {
     </div >
   );
 }
+
+const TUNNEL_SLOT_HINT = 'EdgeView session slot this tunnel holds, and the viewers, terminals or SSH clients attached to it. The tunnel keeps its slot even with no client connected; stop it to free the slot.';
 
 export function ActivityLog({ logs }) {
   const logContentRef = useRef(null);

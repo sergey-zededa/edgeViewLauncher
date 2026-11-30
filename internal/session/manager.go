@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,12 +63,20 @@ type Tunnel struct {
 	wsClosed bool
 	// instID is the EdgeView instance slot the tunnel's websocket holds (the
 	// one its probe won, then whichever slot a reconnect lands on).
-	instID    atomic.Int32
-	clientIP  string // Client endpoint IP from EdgeView
-	config    *zededa.SessionConfig
-	channels  map[uint16]chan []byte // ChanNum -> channel for incoming data
-	channelMu sync.RWMutex
-	nextChan  uint32 // Atomic counter for channel allocation
+	instID atomic.Int32
+	// token is the EdgeView JWT the tunnel's slot was won under; set at
+	// creation and never changed. A tunnel from an older (re-minted) token
+	// never claims a slot of the current one (see slotHolders).
+	token string
+	// activeClients counts the local clients (TCP connections or VNC
+	// websockets) attached right now; see clientAttached.
+	clientsMu     sync.Mutex
+	activeClients int
+	clientIP      string // Client endpoint IP from EdgeView
+	config        *zededa.SessionConfig
+	channels      map[uint16]chan []byte // ChanNum -> channel for incoming data
+	channelMu     sync.RWMutex
+	nextChan      uint32 // Atomic counter for channel allocation
 
 	// Stats (Atomic)
 	bytesSent     int64
@@ -285,6 +294,47 @@ func (t *Tunnel) InstID() int {
 // setInstID records the instance slot the tunnel's websocket won.
 func (t *Tunnel) setInstID(inst int) {
 	t.instID.Store(int32(inst))
+}
+
+// ActiveClients returns how many local clients are attached to the tunnel.
+func (t *Tunnel) ActiveClients() int {
+	t.clientsMu.Lock()
+	defer t.clientsMu.Unlock()
+	return t.activeClients
+}
+
+// clientAttached counts a local client attaching to the tunnel. Both accept
+// paths (tunnelAcceptLoop, handleWSClient) call it synchronously, before the
+// client's handler goroutine starts; handleSharedTunnelConnection counts the
+// client out with clientDetached when it ends.
+func (t *Tunnel) clientAttached() {
+	t.clientsMu.Lock()
+	t.activeClients++
+	t.clientsMu.Unlock()
+}
+
+// clientDetached counts a local client leaving the tunnel.
+func (t *Tunnel) clientDetached() {
+	t.clientsMu.Lock()
+	if t.activeClients > 0 {
+		t.activeClients--
+	}
+	t.clientsMu.Unlock()
+}
+
+// TargetHostPort splits the tunnel's "host:port" TargetIP (IPv6 hosts are
+// not bracketed); TargetPort, when set, overrides the parsed port.
+func (t *Tunnel) TargetHostPort() (string, int) {
+	host, port := t.TargetIP, 0
+	if i := strings.LastIndex(t.TargetIP, ":"); i >= 0 {
+		if p, err := strconv.Atoi(t.TargetIP[i+1:]); err == nil {
+			host, port = t.TargetIP[:i], p
+		}
+	}
+	if t.TargetPort > 0 {
+		port = t.TargetPort
+	}
+	return host, port
 }
 
 // closeTunnelWS sends a close frame on the tunnel's dispatcher websocket and
@@ -650,6 +700,9 @@ func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, 
 		config:    config,
 		channels:  make(map[uint16]chan []byte),
 		nextChan:  0,
+	}
+	if config != nil {
+		tunnel.token = config.Token
 	}
 	tunnel.setInstID(instID)
 	infof(tunnelID, "tunnel to %s holds EdgeView instance slot %d", target, instID)
@@ -2276,7 +2329,9 @@ func (m *Manager) tunnelAcceptLoop(ctx context.Context, listener net.Listener, t
 			fmt.Printf("[%s] TUNNEL[%s] ChanNum=%d: registered (total active=%d, peer=%s)\n",
 				time.Now().Format("15:04:05.000"), tunnel.ID, chanNum, channelTotal, conn.RemoteAddr())
 
-			// Handle this TCP client
+			// Handle this TCP client. Count it in before the handler starts;
+			// handleSharedTunnelConnection counts it out.
+			tunnel.clientAttached()
 			go m.handleSharedTunnelConnection(ctx, conn, tunnel, chanNum, dataChan)
 		}
 	}
@@ -2349,6 +2404,7 @@ func (m *Manager) handleSharedTunnelConnection(ctx context.Context, conn net.Con
 		}
 	}
 
+	defer tunnel.clientDetached() // counted in by the accept path
 	defer func() {
 		conn.Close()
 		tunnel.channelMu.Lock()
@@ -2580,6 +2636,8 @@ func (m *Manager) handleWSClient(ctx context.Context, wsConn *websocket.Conn, tu
 	tunnel.channelMu.Unlock()
 
 	// Handle this client using the shared logic
-	// Note: handleSharedTunnelConnection closes the connection when done
+	// Note: handleSharedTunnelConnection closes the connection (and counts
+	// the client out) when done.
+	tunnel.clientAttached()
 	go m.handleSharedTunnelConnection(ctx, conn, tunnel, chanNum, dataChan)
 }

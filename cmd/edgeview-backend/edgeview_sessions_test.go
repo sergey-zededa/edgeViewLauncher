@@ -113,7 +113,7 @@ func TestGetEdgeViewSessions_LiveSessionProbesSlots(t *testing.T) {
 	// JSON contract: field names and lowercase state strings.
 	raw, _ := json.Marshal(got)
 	for _, frag := range []string{`"available":true`, `"maxSessions":3`, `"inUse":1`, `"free":1`, `"offline":1`, `"unknown":0`,
-		`{"inst":1,"state":"busy","ours":false}`} {
+		`"ours":0`, `{"inst":1,"state":"busy","ours":false,"holders":[]}`} {
 		if !strings.Contains(string(raw), frag) {
 			t.Errorf("JSON %s missing %s", raw, frag)
 		}

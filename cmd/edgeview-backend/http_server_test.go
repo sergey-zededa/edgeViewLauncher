@@ -413,3 +413,35 @@ func TestSendError_E2EUnsupportedCode(t *testing.T) {
 		t.Fatalf("expected the sentinel's message without the wrap chain, got %q", resp.Error)
 	}
 }
+
+// TestHandleListTunnels_SlotAndClientFields checks /api/tunnels carries each
+// tunnel's target port, attached client count and instance slot.
+func TestHandleListTunnels_SlotAndClientFields(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	mgr := session.NewManager()
+	srv := &HTTPServer{app: newTestApp(&fakeZededaClient{}, mgr)}
+	mgr.RegisterTunnel(&session.Tunnel{ID: "t1", NodeID: "node1", Type: "VNC", TargetIP: "10.1.2.3:5900", Status: "active", CreatedAt: time.Now()})
+
+	rr := httptest.NewRecorder()
+	srv.handleListTunnels(rr, httptest.NewRequest(http.MethodGet, "/api/tunnels", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Data []TunnelInfo `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Data) != 1 {
+		t.Fatalf("tunnels = %s", rr.Body.String())
+	}
+	if got := resp.Data[0]; got.TargetPort != 5900 || got.ActiveClients != 0 || got.InstID != 0 {
+		t.Errorf("tunnel = %+v, want TargetPort 5900, 0 clients, slot 0", got)
+	}
+	for _, frag := range []string{`"TargetPort":5900`, `"ActiveClients":0`, `"InstID":0`} {
+		if !strings.Contains(rr.Body.String(), frag) {
+			t.Errorf("JSON %s missing %s", rr.Body.String(), frag)
+		}
+	}
+}
