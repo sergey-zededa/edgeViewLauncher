@@ -7,11 +7,25 @@
 
 /**
  * Read the local clipboard as text. Resolves `{ text }` on success, or
- * `{ error }` when the Clipboard API is missing or the read was refused
- * (permission denied, the WebKit "Paste" callout dismissed, no user gesture);
- * the caller then asks the user to paste the text by hand.
+ * `{ error }` when it can't be read; the caller then asks the user to paste
+ * the text by hand.
+ *
+ * `native` (the Tauri clipboard plugin's readText) is tried first: it reads
+ * the OS clipboard without a prompt. The web Clipboard API is only the
+ * fallback when there is no native reader (a plain browser), because in the
+ * app's WKWebView it pops WebKit's own "Paste" callout and then usually
+ * fails anyway. A native failure (e.g. the clipboard holds no text) goes
+ * straight to the error.
  */
-export async function readClipboardText(nav = typeof navigator !== 'undefined' ? navigator : undefined) {
+export async function readClipboardText({ native, nav = typeof navigator !== 'undefined' ? navigator : undefined } = {}) {
+    if (typeof native === 'function') {
+        try {
+            const text = await native();
+            return { text: typeof text === 'string' ? text : '' };
+        } catch (e) {
+            return { error: (e && e.message) || String(e || 'The clipboard has no text.') };
+        }
+    }
     const clip = nav && nav.clipboard;
     if (!clip || typeof clip.readText !== 'function') {
         return { error: 'Clipboard access is not available in this window.' };

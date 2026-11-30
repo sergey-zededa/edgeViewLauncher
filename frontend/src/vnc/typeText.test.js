@@ -135,18 +135,32 @@ describe('sendStrokes', () => {
 });
 
 describe('readClipboardText', () => {
-    it('returns the clipboard text', async () => {
+    it('reads the native clipboard first, without touching the web Clipboard API', async () => {
+        const native = vi.fn().mockResolvedValue('echo hi\n');
+        const nav = { clipboard: { readText: vi.fn() } };
+        expect(await readClipboardText({ native, nav })).toEqual({ text: 'echo hi\n' });
+        expect(nav.clipboard.readText).not.toHaveBeenCalled();
+    });
+
+    it('reports a native failure instead of falling back to the WebKit paste prompt', async () => {
+        const native = vi.fn().mockRejectedValue('The clipboard contents were not available in the requested format');
+        const nav = { clipboard: { readText: vi.fn() } };
+        expect((await readClipboardText({ native, nav })).error).toMatch(/not available in the requested format/);
+        expect(nav.clipboard.readText).not.toHaveBeenCalled();
+    });
+
+    it('uses the web Clipboard API when there is no native reader', async () => {
         const nav = { clipboard: { readText: vi.fn().mockResolvedValue('echo hi\n') } };
-        expect(await readClipboardText(nav)).toEqual({ text: 'echo hi\n' });
+        expect(await readClipboardText({ nav })).toEqual({ text: 'echo hi\n' });
     });
 
-    it('reports an error when the Clipboard API is missing', async () => {
-        expect((await readClipboardText({})).error).toMatch(/not available/);
-        expect((await readClipboardText(null)).error).toMatch(/not available/);
+    it('reports an error when no clipboard reader is available', async () => {
+        expect((await readClipboardText({ nav: {} })).error).toMatch(/not available/);
+        expect((await readClipboardText({ nav: null })).error).toMatch(/not available/);
     });
 
-    it('reports an error when the read is refused', async () => {
+    it('reports an error when the web read is refused', async () => {
         const nav = { clipboard: { readText: vi.fn().mockRejectedValue(new Error('NotAllowedError')) } };
-        expect(await readClipboardText(nav)).toEqual({ error: 'NotAllowedError' });
+        expect(await readClipboardText({ nav })).toEqual({ error: 'NotAllowedError' });
     });
 });

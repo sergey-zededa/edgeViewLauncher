@@ -14,6 +14,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, emit } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { readText as readClipboardNative } from '@tauri-apps/plugin-clipboard-manager';
 
 // ── Generic backend proxy ─────────────────────────────────────────────────────
 
@@ -258,6 +259,14 @@ export const openVncWindow = (options) =>
 
 export const openTerminalWindow = (options) =>
     invoke('open_terminal_window', { options });
+
+/**
+ * Read the OS clipboard as text through the Tauri clipboard plugin (allowed
+ * for VNC windows only, capabilities/vnc-clipboard.json). Unlike
+ * navigator.clipboard it shows no WebKit "Paste" prompt. Rejects when the
+ * clipboard holds no text.
+ */
+export const ReadClipboardText = () => readClipboardNative();
 
 export const resizeWindow = (width, height) =>
     invoke('resize_window', { width, height });

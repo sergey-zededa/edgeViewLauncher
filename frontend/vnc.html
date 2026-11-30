@@ -310,7 +310,7 @@
         // noVNC 1.7.x removed the "./lib/rfb" subpath export — only the
         // package root is exposed, with RFB as the default export.
         import RFB from '@novnc/novnc';
-        import { resizeWindow, closeCurrentWindow, CloseTunnel, ListTunnels } from './src/tauriAPI.js';
+        import { resizeWindow, closeCurrentWindow, CloseTunnel, ListTunnels, ReadClipboardText } from './src/tauriAPI.js';
         import { getFramebufferSize, computeWindowSize, needsScaling, getScreenLimits } from './src/vnc/viewport.js';
         import { textToStrokes, sendStrokes, describeTypeResult, readClipboardText } from './src/vnc/typeText.js';
         import { checkTunnel, TUNNEL_GONE_MESSAGE } from './src/vnc/tunnelState.js';
@@ -683,7 +683,7 @@
             }
             pasteBusy = true;
             try {
-                const res = await readClipboardText();
+                const res = await readClipboardText({ native: ReadClipboardText });
                 if (res.error) {
                     openPasteDialog(res.error);
                 } else {
