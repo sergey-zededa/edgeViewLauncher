@@ -884,6 +884,13 @@ type TunnelInfo struct {
 	// to surface an activity-log message and (for built-in terminals) drive
 	// auto-recovery.
 	LastRecovery *session.RecoveryEvent `json:"LastRecovery,omitempty"`
+	// TargetPort is the port of TargetIP ("host:port").
+	TargetPort int `json:"TargetPort"`
+	// ActiveClients is the number of local clients attached right now.
+	ActiveClients int `json:"ActiveClients"`
+	// InstID is the EdgeView instance slot the tunnel holds (0 in
+	// single-instance mode).
+	InstID int `json:"InstID"`
 }
 
 func (s *HTTPServer) handleListTunnels(w http.ResponseWriter, r *http.Request) {
@@ -898,6 +905,7 @@ func (s *HTTPServer) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 	for _, t := range tunnels {
 		name, projectID := s.app.GetNodeMeta(t.NodeID)
 		sent, received, lastActivity := t.GetStats()
+		_, targetPort := t.TargetHostPort()
 		infos = append(infos, TunnelInfo{
 			ID:            t.ID,
 			NodeID:        t.NodeID,
@@ -914,6 +922,9 @@ func (s *HTTPServer) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 			BytesReceived: received,
 			LastActivity:  lastActivity,
 			LastRecovery:  t.GetLastRecovery(),
+			TargetPort:    targetPort,
+			ActiveClients: t.ActiveClients(),
+			InstID:        t.InstID(),
 		})
 	}
 

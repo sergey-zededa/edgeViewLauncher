@@ -2057,6 +2057,15 @@ body {
 
 .stats-text .divider {
     color: var(--border-color);
+}
+
+/* EdgeView slot and attached-client count on a tunnel row. */
+.tunnel-slot-info {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    white-space: nowrap;
+    cursor: help;
 }.toast-container {
     position: fixed;
     bottom: 24px;

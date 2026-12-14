@@ -1313,13 +1313,16 @@ func (a *App) GetSSHStatus(nodeID string) *SSHStatus {
 // use. Available is false (and the counts zero) when the controller has no
 // live EdgeView session for the device or its token can't be read.
 type EdgeViewSessions struct {
-	Available   bool               `json:"available"`
-	MaxSessions int                `json:"maxSessions"`
-	InUse       int                `json:"inUse"`
-	Free        int                `json:"free"`
-	Offline     int                `json:"offline"`
-	Unknown     int                `json:"unknown"`
-	Slots       []session.SlotInfo `json:"slots"`
+	Available   bool `json:"available"`
+	MaxSessions int  `json:"maxSessions"`
+	InUse       int  `json:"inUse"`
+	Free        int  `json:"free"`
+	Offline     int  `json:"offline"`
+	Unknown     int  `json:"unknown"`
+	// Ours is how many slots this launcher's own tunnels hold (see each
+	// slot's holders).
+	Ours  int                `json:"ours"`
+	Slots []session.SlotInfo `json:"slots"`
 }
 
 // GetEdgeViewSessions reports EdgeView session usage for a device without
@@ -1359,6 +1362,7 @@ func (a *App) GetEdgeViewSessions(ctx context.Context, nodeID string) (*EdgeView
 		Free:        sum.Free,
 		Offline:     sum.Offline,
 		Unknown:     sum.Unknown,
+		Ours:        sum.Ours,
 		Slots:       sum.Slots,
 	}
 	if out.Slots == nil {
