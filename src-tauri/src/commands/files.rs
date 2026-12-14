@@ -41,7 +41,7 @@ pub async fn save_collected_file(
 
     // Stream-download from Go backend
     let url = format!("http://localhost:{port}{api_path}?jobId={job_id}");
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get(&url)
         .send()
         .await

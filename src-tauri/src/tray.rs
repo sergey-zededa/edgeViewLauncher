@@ -50,7 +50,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = app2.emit("tunnel-closing", serde_json::json!({ "tunnelId": tid }));
                     tauri::async_runtime::spawn(async move {
                         let url = format!("http://localhost:{port}/api/tunnel/{tid}");
-                        let _ = reqwest::Client::new().delete(&url).send().await;
+                        let _ = crate::http::client().delete(&url).send().await;
                         // Refresh the tray immediately so the just-closed tunnel
                         // disappears from the menu without waiting for the poll.
                         update_tray_menu(&app2).await;
@@ -240,7 +240,7 @@ fn build_signature(user_label: Option<&str>, tunnels: &[serde_json::Value]) -> S
 
 async fn fetch_user_label(port: u16) -> Option<String> {
     let url = format!("http://localhost:{port}/api/user-info");
-    let resp = reqwest::Client::new().get(&url).send().await.ok()?;
+    let resp = crate::http::client().get(&url).send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
     let data = json.get("data")?.as_object()?;
     let owner = data.get("tokenOwner")?.as_str()?.to_string();
@@ -249,7 +249,7 @@ async fn fetch_user_label(port: u16) -> Option<String> {
 
 async fn fetch_tunnels(port: u16) -> Option<Vec<serde_json::Value>> {
     let url = format!("http://localhost:{port}/api/tunnels");
-    let resp = reqwest::Client::new().get(&url).send().await.ok()?;
+    let resp = crate::http::client().get(&url).send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
     json.get("data")?.as_array().cloned()
 }

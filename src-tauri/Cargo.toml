@@ -30,7 +30,8 @@ tauri-plugin-clipboard-manager = "2"
 serde        = { version = "1", features = ["derive"] }
 serde_json   = "1"
 tokio        = { version = "1", features = ["full"] }
-reqwest      = { version = "0.13", features = ["json", "stream"] }
+reqwest      = { version = "0.13", default-features = false, features = ["json", "stream"] }  # localhost HTTP only; see src/http.rs
+rustls       = { version = "0.23", default-features = false, features = ["ring", "std"] }
 keyring      = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 dirs-next    = "2"
 futures-util = "0.3"

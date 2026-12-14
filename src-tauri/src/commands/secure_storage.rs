@@ -492,7 +492,7 @@ pub async fn inject_secure_config(app: AppHandle) -> Result<(), String> {
 
     // 3. Push to backend
     let url = format!("http://localhost:{port}/api/settings");
-    match reqwest::Client::new().post(&url).json(&config).send().await {
+    match crate::http::client().post(&url).json(&config).send().await {
         Ok(_) => {
             println!("[SecureStorage] Secure configuration injected via command");
             *state.is_configured.lock().unwrap() = true;
