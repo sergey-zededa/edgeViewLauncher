@@ -24,8 +24,7 @@ static LAST_TRAY_SIG: Mutex<Option<String>> = Mutex::new(None);
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let tray = TrayIconBuilder::with_id("main-tray")
         .tooltip("EdgeView Launcher")
-        .icon(tauri::image::Image::from_bytes(include_bytes!("../../assets/trayTemplate.png")).expect("tray icon"))
-        .icon_as_template(true)
+        .icon_templated(tauri::image::Image::from_bytes(include_bytes!("../../assets/trayTemplate.png")).expect("tray icon"))
         .menu(&build_initial_menu(app)?)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| {
