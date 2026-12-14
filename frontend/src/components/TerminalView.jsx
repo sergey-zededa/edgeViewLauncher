@@ -1,5 +1,5 @@
 import { useRef, useState, useEffect } from 'react';
-import { getBackendPort, closeCurrentWindow, CloseTunnel, EmitTunnelClosing } from '../tauriAPI';
+import { getBackendPort, closeCurrentWindow, CloseTunnel, EmitTunnelClosing, SetTunnelAutoClose } from '../tauriAPI';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -354,11 +354,25 @@ const TerminalView = ({ port }) => {
         };
     }, [port]);
 
-    const handleClose = () => {
+    const closeWindow = () => {
         closeCurrentWindow().catch(err => {
             console.error('Failed to close window', err);
             window.close();
         });
+    };
+
+    // Close Window (Leave Tunnel Open): switch the tunnel's auto-close off
+    // first so it outlives this window. Best effort: the window closes even
+    // if that fails.
+    const handleClose = async () => {
+        if (connectionInfo.tunnelId) {
+            try {
+                await SetTunnelAutoClose(connectionInfo.tunnelId, false);
+            } catch (err) {
+                console.error('Failed to keep tunnel open:', err);
+            }
+        }
+        closeWindow();
     };
 
     const handleStopTunnelAndClose = async () => {
@@ -373,7 +387,7 @@ const TerminalView = ({ port }) => {
                 console.error('Failed to close tunnel:', err);
             }
         }
-        handleClose();
+        closeWindow();
     };
 
     return (

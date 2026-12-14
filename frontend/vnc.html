@@ -174,6 +174,65 @@
             transform: translate(-50%, -50%);
             color: #fff;
             font-size: 16px;
+            max-width: 80%;
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+        }
+
+        /* Fallback when the local clipboard can't be read: the user pastes
+           the text here and it is typed into the VM. */
+        #paste-dialog {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.5);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 10;
+        }
+
+        #paste-dialog[hidden] {
+            display: none;
+        }
+
+        #paste-box {
+            background: var(--bg-header);
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            padding: 14px;
+            width: min(520px, 90vw);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            color: var(--text-primary);
+            font-size: 13px;
+        }
+
+        #paste-hint {
+            color: var(--text-secondary);
+            font-size: 12px;
+        }
+
+        #paste-text {
+            width: 100%;
+            min-height: 120px;
+            resize: vertical;
+            background: var(--bg-btn);
+            color: var(--text-btn);
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            padding: 6px;
+            font-family: ui-monospace, Menlo, Consolas, monospace;
+            font-size: 12px;
+        }
+
+        #paste-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
         }
     </style>
     <script>
@@ -229,10 +288,21 @@
         <div id="vnc-controls">
             <button class="control-button" id="btn-ctrl-alt-del">Ctrl+Alt+Del</button>
             <button class="control-button" id="btn-ctrl-c">Ctrl+C</button>
-            <button class="control-button" id="btn-ctrl-v">Ctrl+V</button>
+            <button class="control-button" id="btn-ctrl-v" title="Type local clipboard into the VM">Paste</button>
             <button class="control-button" id="btn-tab">Tab</button>
             <button class="control-button" id="btn-esc">Esc</button>
             <button class="control-button" id="btn-fullscreen">Fullscreen</button>
+        </div>
+    </div>
+    <div id="paste-dialog" hidden>
+        <div id="paste-box" role="dialog" aria-labelledby="paste-title">
+            <div id="paste-title">Paste text to type into the VM</div>
+            <div id="paste-hint"></div>
+            <textarea id="paste-text" spellcheck="false" autocomplete="off"></textarea>
+            <div id="paste-actions">
+                <button class="control-button" id="paste-cancel">Cancel</button>
+                <button class="control-button" id="paste-type">Type into VM</button>
+            </div>
         </div>
     </div>
 
@@ -240,7 +310,10 @@
         // noVNC 1.7.x removed the "./lib/rfb" subpath export — only the
         // package root is exposed, with RFB as the default export.
         import RFB from '@novnc/novnc';
-        import { resizeWindow, closeCurrentWindow, CloseTunnel } from './src/tauriAPI.js';
+        import { resizeWindow, closeCurrentWindow, CloseTunnel, SetTunnelAutoClose, ListTunnels, ReadClipboardText } from './src/tauriAPI.js';
+        import { getFramebufferSize, computeWindowSize, needsScaling, getScreenLimits } from './src/vnc/viewport.js';
+        import { textToStrokes, sendStrokes, describeTypeResult, readClipboardText } from './src/vnc/typeText.js';
+        import { checkTunnel, TUNNEL_GONE_MESSAGE } from './src/vnc/tunnelState.js';
 
         const urlParams = new URLSearchParams(window.location.search);
         const port = urlParams.get('port');
@@ -271,9 +344,147 @@
         console.log(`VNC: Connecting to ${url} for node ${nodeName}`);
 
         let rfb = null;
+        let connected = false;
         let retryCount = 0;
         const maxRetries = 5;
         const retryDelay = 1000; // Start with 1 second
+
+        // The window only ever reconnects to its own tunnel; this identifies it.
+        const tunnelRef = { tunnelId, port };
+        const tunnelGone = async () => (await checkTunnel(ListTunnels, tunnelRef)) === 'gone';
+
+        // Keep keystrokes going to the VM after a toolbar button took focus.
+        const focusRemote = () => {
+            if (rfb && connected) rfb.focus({ preventScroll: true });
+        };
+
+        // Show a message (and optionally a Reconnect button) in the loading area.
+        function showLoading(message, { reconnect = false } = {}) {
+            loading.replaceChildren();
+            const text = document.createElement('div');
+            text.textContent = message;
+            loading.appendChild(text);
+            if (reconnect) {
+                const btn = document.createElement('button');
+                btn.className = 'control-button';
+                btn.id = 'btn-reconnect';
+                btn.textContent = 'Reconnect';
+                btn.addEventListener('click', reconnectToTunnel);
+                loading.appendChild(btn);
+            }
+            if (!loading.parentNode) {
+                canvas.appendChild(loading);
+            }
+        }
+
+        function showTunnelGone() {
+            statusText.textContent = 'Tunnel closed';
+            showLoading(TUNNEL_GONE_MESSAGE);
+        }
+
+        // Dead end (auto-retries used up, or the server closed the connection):
+        // offer a Reconnect, unless the tunnel itself is gone.
+        async function showDisconnected(message) {
+            if (await tunnelGone()) {
+                showTunnelGone();
+                return;
+            }
+            showLoading(message, { reconnect: true });
+        }
+
+        // Retry the same ws://127.0.0.1:<port>; never opens a new tunnel.
+        async function reconnectToTunnel() {
+            showLoading('Reconnecting...');
+            if (await tunnelGone()) {
+                showTunnelGone();
+                return;
+            }
+            retryCount = 0;
+            connect();
+        }
+
+        // Scale the remote screen down only when it doesn't fit the viewer
+        // area; one that fits is shown 1:1. noVNC maps mouse coordinates
+        // through the scale.
+        function updateScaling() {
+            if (!rfb) return;
+            const fb = getFramebufferSize(rfb, canvas);
+            const scale = needsScaling({
+                fbWidth: fb && fb.width,
+                fbHeight: fb && fb.height,
+                viewWidth: canvas.clientWidth,
+                viewHeight: canvas.clientHeight,
+            });
+            if (rfb.scaleViewport !== scale) {
+                rfb.scaleViewport = scale;
+            }
+        }
+        window.addEventListener('resize', updateScaling);
+
+        // noVNC 1.7 has no event for a remote resolution change, so watch the
+        // framebuffer size while connected and re-fit the window when it changes.
+        let sizedFor = null; // framebuffer size the window was last fitted to
+        let fbWatch = null;
+        function checkFramebuffer() {
+            const fb = rfb && getFramebufferSize(rfb, canvas);
+            if (fb && (!sizedFor || fb.width !== sizedFor.width || fb.height !== sizedFor.height)) {
+                resizeWindowToFit();
+            }
+        }
+        function stopFbWatch() {
+            if (fbWatch) {
+                clearInterval(fbWatch);
+                fbWatch = null;
+            }
+        }
+
+        function resizeWindowToFit() {
+            if (!rfb) return;
+
+            const fb = getFramebufferSize(rfb, canvas);
+            if (!fb) {
+                console.warn('Could not determine remote screen dimensions');
+                return;
+            }
+            sizedFor = fb;
+
+            // Leave the window alone in fullscreen; just re-check the scaling.
+            if (document.fullscreenElement) {
+                updateScaling();
+                return;
+            }
+
+            // Use getBoundingClientRect for precise measurements including borders
+            const header = document.getElementById('vnc-header');
+            const controls = document.getElementById('vnc-controls');
+            const headerHeight = header ? header.getBoundingClientRect().height : 40;
+            const controlsHeight = controls ? controls.getBoundingClientRect().height : 40;
+
+            // Fit the framebuffer, clamped to the screen. A minimum width keeps
+            // the controls from wrapping.
+            const { maxWidth, maxHeight } = getScreenLimits();
+            const size = computeWindowSize({
+                fbWidth: fb.width,
+                fbHeight: fb.height,
+                chromeHeight: headerHeight + controlsHeight,
+                minWidth: 680,
+                maxWidth,
+                maxHeight,
+            });
+
+            console.log(`Resizing window to ${size.width}x${size.height} (Remote: ${fb.width}x${fb.height}, Header: ${headerHeight}, Controls: ${controlsHeight}${size.clamped ? ', scaled to fit the screen' : ''})`);
+
+            // A window that ends up the same size fires no resize event.
+            updateScaling();
+            (async () => {
+                try {
+                    await resizeWindow(size.width, size.height);
+                } catch (err) {
+                    console.warn('Window resize failed:', err);
+                }
+                updateScaling();
+            })();
+        }
 
         function connect() {
             try {
@@ -288,94 +499,32 @@
                     viewOnly: false
                 });
 
-                // Optimize for speed
-                rfb.scaleViewport = false;
+                // Never ask the VM to change resolution; scale the remote
+                // screen down instead when it doesn't fit (see updateScaling).
                 rfb.resizeSession = false;
-
-                const resizeWindowToFit = () => {
-                    if (!rfb) return;
-
-                    // Get remote screen dimensions from noVNC
-                    // noVNC stores the display in rfb._display (internal property)
-                    let width = 0;
-                    let height = 0;
-
-                    // Try accessing the internal _display property which has the framebuffer dimensions
-                    if (rfb._display && rfb._display._fb_width && rfb._display._fb_height) {
-                        width = rfb._display._fb_width;
-                        height = rfb._display._fb_height;
-                        console.log(`Got dimensions from _display: ${width}x${height}`);
-                    }
-
-                    // Fallback: try to get from the canvas element
-                    if (!width || !height) {
-                        const canvasElem = document.querySelector('#vnc-canvas canvas');
-                        if (canvasElem) {
-                            width = canvasElem.width;
-                            height = canvasElem.height;
-                            console.log(`Got dimensions from canvas: ${width}x${height}`);
-                        }
-                    }
-
-                    // Another fallback: try rfb._screen if it exists
-                    if (!width || !height) {
-                        if (rfb._screen) {
-                            const rect = rfb._screen.getBoundingClientRect();
-                            if (rect.width && rect.height) {
-                                width = rect.width;
-                                height = rect.height;
-                                console.log(`Got dimensions from _screen rect: ${width}x${height}`);
-                            }
-                        }
-                    }
-
-                    if (width && height) {
-                        // Calculate total size including header and controls
-                        const header = document.getElementById('vnc-header');
-                        const controls = document.getElementById('vnc-controls');
-
-                        // Use getBoundingClientRect for precise measurements including borders
-                        const headerHeight = header ? header.getBoundingClientRect().height : 40;
-                        const controlsHeight = controls ? controls.getBoundingClientRect().height : 40;
-
-                        // Enforce a minimum width to ensure controls don't wrap
-                        const minWidth = 680;
-                        const totalWidth = Math.max(width, minWidth);
-
-                        // Use exact measurements - no extra buffer needed
-                        const totalHeight = Math.round(height + headerHeight + controlsHeight);
-                        const totalWidthInt = Math.round(totalWidth);
-
-                        console.log(`Resizing window to ${totalWidthInt}x${totalHeight} (Remote: ${width}x${height}, Header: ${headerHeight}, Controls: ${controlsHeight})`);
-
-                        if (resizeWindow) {
-                            resizeWindow(totalWidthInt, totalHeight);
-                        }
-                    } else {
-                        console.warn('Could not determine remote screen dimensions');
-                    }
-                };
+                updateScaling();
 
                 rfb.addEventListener("connect", () => {
                     if (loading && loading.parentNode) {
                         loading.remove();
                     }
+                    connected = true;
                     statusText.textContent = 'Connected';
                     statusDot.classList.remove('disconnected');
                     statusDot.classList.add('connected');
                     rfb.focus();
                     retryCount = 0; // Reset retry count on successful connection
 
-                    // Attempt resize after a short delay to ensure display is ready
-                    setTimeout(resizeWindowToFit, 500);
+                    // Fit the window after a short delay to ensure display is
+                    // ready, then follow remote resolution changes.
+                    stopFbWatch();
+                    setTimeout(checkFramebuffer, 500);
+                    fbWatch = setInterval(checkFramebuffer, 1000);
                 });
 
-                rfb.addEventListener("desktopresize", () => {
-                    console.log("Desktop resized");
-                    resizeWindowToFit();
-                });
-
-                rfb.addEventListener("disconnect", (e) => {
+                rfb.addEventListener("disconnect", async (e) => {
+                    connected = false;
+                    stopFbWatch();
                     const reason = e.detail.clean ? "Closed cleanly" : "Connection dropped";
                     statusText.textContent = `Disconnected: ${reason}`;
                     statusDot.classList.remove('connected');
@@ -383,15 +532,17 @@
 
                     // Only retry if it's not a clean disconnect and we haven't exceeded max retries
                     if (!e.detail.clean && retryCount < maxRetries) {
+                        // Retrying is pointless once the tunnel itself is gone.
+                        if (await tunnelGone()) {
+                            showTunnelGone();
+                            return;
+                        }
                         retryCount++;
                         const delay = retryDelay * retryCount; // Exponential backoff
                         statusText.textContent = `Connection failed, retrying in ${delay / 1000}s...`;
                         setTimeout(connect, delay);
                     } else {
-                        loading.textContent = `Disconnected: ${reason}`;
-                        if (!loading.parentNode) {
-                            canvas.appendChild(loading);
-                        }
+                        showDisconnected(`Disconnected: ${reason}`);
                     }
                 });
 
@@ -405,6 +556,8 @@
                     retryCount++;
                     const delay = retryDelay * retryCount;
                     setTimeout(connect, delay);
+                } else {
+                    showDisconnected(`Error: ${err.message}`);
                 }
             }
         }
@@ -417,6 +570,7 @@
             if (rfb) {
                 rfb.sendCtrlAltDel();
             }
+            focusRemote();
         });
 
         document.getElementById('btn-ctrl-c').addEventListener('click', () => {
@@ -426,14 +580,117 @@
                 rfb.sendKey(0x0063, 'KeyC', false);        // C up
                 rfb.sendKey(0xFFE3, 'ControlLeft', false); // Ctrl up
             }
+            focusRemote();
         });
 
-        document.getElementById('btn-ctrl-v').addEventListener('click', () => {
-            if (rfb) {
-                rfb.sendKey(0xFFE3, 'ControlLeft', true);  // Ctrl down
-                rfb.sendKey(0x0076, 'KeyV', true);         // V down
-                rfb.sendKey(0x0076, 'KeyV', false);        // V up
-                rfb.sendKey(0xFFE3, 'ControlLeft', false); // Ctrl up
+        // Paste: type the *local* clipboard into the VM as keystrokes (the VNC
+        // server has no clipboard channel; a Ctrl+V keystroke would only paste
+        // the VM's own clipboard). While typing, the button stops it.
+        const btnPaste = document.getElementById('btn-ctrl-v');
+        const PASTE_LABEL = btnPaste.textContent;
+        const PASTE_TITLE = btnPaste.title;
+        const SHOW_PROGRESS_FROM = 64; // keystrokes; shorter text is done in a blink
+        let pasteBusy = false;
+        let typingJob = null;
+
+        // Briefly show a message in the header status line.
+        let statusTimer = null;
+        function flashStatus(message) {
+            statusText.textContent = message;
+            clearTimeout(statusTimer);
+            statusTimer = setTimeout(() => {
+                if (statusText.textContent === message && connected) {
+                    statusText.textContent = 'Connected';
+                }
+            }, 5000);
+        }
+
+        async function typeIntoVm(text) {
+            const target = rfb;
+            if (!target || !connected) return;
+            const { strokes, skipped, skippedChars } = textToStrokes(text);
+            if (!strokes.length) {
+                flashStatus(skipped ? describeTypeResult({ sent: 0, total: 0, skipped, skippedChars, aborted: false }) : 'Nothing to paste: the clipboard is empty');
+                focusRemote();
+                return;
+            }
+            const job = { cancelled: false };
+            typingJob = job;
+            const showProgress = (sent, total) => {
+                if (total >= SHOW_PROGRESS_FROM) btnPaste.textContent = `Stop (${sent}/${total})`;
+            };
+            btnPaste.title = 'Stop typing';
+            showProgress(0, strokes.length);
+            focusRemote();
+            try {
+                const result = await sendStrokes(target, strokes, {
+                    // Stop on request, or if the connection was replaced/dropped.
+                    isCancelled: () => job.cancelled || rfb !== target || !connected,
+                    onProgress: showProgress,
+                });
+                if (result.aborted || skipped) {
+                    flashStatus(describeTypeResult({ ...result, skipped, skippedChars }));
+                }
+            } finally {
+                typingJob = null;
+                btnPaste.textContent = PASTE_LABEL;
+                btnPaste.title = PASTE_TITLE;
+                focusRemote();
+            }
+        }
+
+        // Fallback when the clipboard can't be read: let the user paste here.
+        const pasteDialog = document.getElementById('paste-dialog');
+        const pasteText = document.getElementById('paste-text');
+        function openPasteDialog(reason) {
+            console.warn('Clipboard read failed:', reason);
+            const shortcut = /Mac/i.test(navigator.platform || navigator.userAgent) ? 'Cmd+V' : 'Ctrl+V';
+            document.getElementById('paste-hint').textContent =
+                `The clipboard couldn't be read here. Paste the text below with ${shortcut}; it will be typed into the VM.`;
+            pasteText.value = '';
+            pasteDialog.hidden = false;
+            pasteText.focus();
+        }
+        function closePasteDialog() {
+            pasteDialog.hidden = true;
+            focusRemote();
+        }
+        function submitPasteDialog() {
+            const text = pasteText.value;
+            pasteDialog.hidden = true;
+            typeIntoVm(text);
+        }
+        document.getElementById('paste-cancel').addEventListener('click', closePasteDialog);
+        document.getElementById('paste-type').addEventListener('click', submitPasteDialog);
+        pasteText.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                closePasteDialog();
+            } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                submitPasteDialog();
+            }
+        });
+
+        btnPaste.addEventListener('click', async () => {
+            if (typingJob) {
+                typingJob.cancelled = true;
+                return;
+            }
+            if (pasteBusy || !rfb || !connected) {
+                focusRemote();
+                return;
+            }
+            pasteBusy = true;
+            try {
+                const res = await readClipboardText({ native: ReadClipboardText });
+                if (res.error) {
+                    openPasteDialog(res.error);
+                } else {
+                    await typeIntoVm(res.text);
+                }
+            } finally {
+                pasteBusy = false;
             }
         });
 
@@ -442,6 +699,7 @@
                 rfb.sendKey(0xFF09, 'Tab', true);  // Tab down
                 rfb.sendKey(0xFF09, 'Tab', false); // Tab up
             }
+            focusRemote();
         });
 
         document.getElementById('btn-esc').addEventListener('click', () => {
@@ -449,6 +707,7 @@
                 rfb.sendKey(0xFF1B, 'Escape', true);  // Esc down
                 rfb.sendKey(0xFF1B, 'Escape', false); // Esc up
             }
+            focusRemote();
         });
 
         document.getElementById('btn-fullscreen').addEventListener('click', () => {
@@ -457,6 +716,7 @@
             } else {
                 document.documentElement.requestFullscreen();
             }
+            focusRemote();
         });
 
         // Stop tunnel & close window button
@@ -474,7 +734,16 @@
         }
 
         // Close window button
-        document.getElementById('btn-close').addEventListener('click', () => {
+        // Leave Tunnel Open: switch the tunnel's auto-close off first so it
+        // outlives this window (best effort: close the window regardless).
+        document.getElementById('btn-close').addEventListener('click', async () => {
+            if (tunnelId) {
+                try {
+                    await SetTunnelAutoClose(tunnelId, false);
+                } catch (err) {
+                    console.error('Failed to keep tunnel open:', err);
+                }
+            }
             closeCurrentWindow().catch(() => window.close());
         });
     </script>

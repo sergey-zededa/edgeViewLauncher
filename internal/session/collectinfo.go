@@ -185,7 +185,7 @@ func (m *Manager) runCollectInfo(ctx context.Context, job *CollectInfoJob, confi
 			foundAlternative := false
 			// Try next instance in round-robin fashion
 			for i := 1; i < config.MaxInst; i++ {
-				nextInstID := (currentInstID + i) % config.MaxInst
+				nextInstID := rotateInst(currentInstID, i, config.MaxInst)
 				if !triedInstances[nextInstID] {
 					currentInstID = nextInstID
 					foundAlternative = true
@@ -226,6 +226,10 @@ func (m *Manager) runCollectInfo(ctx context.Context, job *CollectInfoJob, confi
 		return
 	}
 	defer wsConn.Close()
+	// ReadMessage below doesn't watch ctx; closing the websocket is what
+	// makes a cancelled job let go of its instance slot right away.
+	stopCloseOnCancel := context.AfterFunc(ctx, func() { wsConn.Close() })
+	defer stopCloseOnCancel()
 
 	// Read loop
 	var file *os.File

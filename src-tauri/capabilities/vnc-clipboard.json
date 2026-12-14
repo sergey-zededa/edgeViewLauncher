@@ -1,0 +1,6 @@
+{
+  "identifier": "vnc-clipboard",
+  "description": "VNC windows read the local clipboard natively for the Paste button (no WebKit paste prompt)",
+  "windows": ["vnc-*"],
+  "permissions": ["clipboard-manager:allow-read-text"]
+}
