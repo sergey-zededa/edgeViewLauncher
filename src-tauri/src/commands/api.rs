@@ -34,7 +34,7 @@ pub async fn api_call(
     }
 
     let url = format!("http://localhost:{port}{endpoint}");
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
 
     let request = match method.to_uppercase().as_str() {
         "GET" => client.get(&url),
@@ -130,7 +130,7 @@ mod tests {
         let state = make_state_with_port(port);
         // We call the internal logic directly since we can't easily construct a Tauri State
         let url = format!("http://localhost:{port}/api/user-info");
-        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        let resp = crate::http::client().get(&url).send().await.unwrap();
         let body: Value = resp.json().await.unwrap();
 
         assert_eq!(body["success"], json!(true));
@@ -152,7 +152,7 @@ mod tests {
             .await;
 
         let url = format!("http://localhost:{port}/api/search-nodes");
-        let resp = reqwest::Client::new()
+        let resp = crate::http::client()
             .post(&url)
             .json(&json!({"query": "test", "limit": 10}))
             .send()
@@ -176,7 +176,7 @@ mod tests {
             .await;
 
         let url = format!("http://localhost:{port}/api/tunnel/tunnel-1");
-        let resp = reqwest::Client::new().delete(&url).send().await.unwrap();
+        let resp = crate::http::client().delete(&url).send().await.unwrap();
         let text = resp.text().await.unwrap();
 
         // Empty body should be handled without a JSON parse error
