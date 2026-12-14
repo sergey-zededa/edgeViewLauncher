@@ -405,6 +405,10 @@ describe('App configuration and tunnels', () => {
     expect(withinSection.getByText(/localhost:6000/)).toBeInTheDocument();
     expect(withinSection.getByText(/TX: 0 B/)).toBeInTheDocument();
 
+    // A 'vnc' tunnel is a WebSocket server: only the built-in viewer can use it.
+    expect(withinSection.getByTitle('Open Built-in VNC Viewer')).toBeInTheDocument();
+    expect(withinSection.queryByTitle('Open External VNC Viewer')).not.toBeInTheDocument();
+
     // A second click reuses the open tunnel: no second row, a log line instead.
     electronAPI.StartTunnel.mockResolvedValueOnce({ port: 6000, tunnelId: 'tunnel-1', reused: true, autoClose: true });
     fireEvent.click(within(appRow).getByRole('button', { name: /\bconnect\b/i }));
@@ -451,6 +455,13 @@ describe('App configuration and tunnels', () => {
       expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc-tcp');
     });
     expect(electronAPI.openVncWindow).not.toHaveBeenCalled();
+
+    // A vnc-tcp tunnel is raw TCP: only an external viewer can use it.
+    const section = (await screen.findByText('Active Tunnels')).closest('.active-tunnels-section');
+    await waitFor(() => {
+      expect(within(section).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    });
+    expect(within(section).queryByTitle('Open Built-in VNC Viewer')).not.toBeInTheDocument();
   });
 
   it('renders Activity Log section when a node is selected', async () => {
@@ -1705,6 +1716,67 @@ describe('Status bar and global tunnels', () => {
     await waitFor(() => expect(within(globalSection).getByText('2 clients')).toBeInTheDocument());
     expect(within(globalSection).getByText('Slot 2 · 1 client')).toBeInTheDocument();
     expect(within(globalSection).queryByText(/Slot 0/)).not.toBeInTheDocument();
+  });
+
+  it('polled VNC tunnel rows offer only the viewer their protocol supports', async () => {
+    electronAPI.GetSettings.mockResolvedValue(configWithToken);
+    electronAPI.SecureStorageGetSettings.mockResolvedValue(configWithToken);
+
+    const node = { id: 'node-1', name: 'Node 1', status: 'online', project: 'proj-1' };
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node], [{ id: 'proj-1', name: 'Project 1' }]));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([]));
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled' });
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+
+    electronAPI.ListTunnels.mockResolvedValue([
+      // Plain TCP tunnel to a VNC port: raw TCP, external viewer only.
+      {
+        ID: 'tun-tcp', NodeID: 'node-1', NodeName: 'Node 1', Type: 'TCP',
+        TargetIP: '10.0.0.1:5900', LocalPort: 6001, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+      // Backend "VNC" is either vnc or vnc-tcp; Protocol tells them apart.
+      {
+        ID: 'tun-vnc', NodeID: 'node-1', NodeName: 'Node 1', Type: 'VNC', Protocol: 'vnc',
+        TargetIP: '10.0.0.1:5901', LocalPort: 6002, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+      {
+        ID: 'tun-vnc-tcp', NodeID: 'node-1', NodeName: 'Node 1', Type: 'VNC', Protocol: 'vnc-tcp',
+        TargetIP: '10.0.0.1:5902', LocalPort: 6003, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+      // No Protocol (can't tell): both viewers, as before.
+      {
+        ID: 'tun-unknown', NodeID: 'node-1', NodeName: 'Node 1', Type: 'VNC',
+        TargetIP: '10.0.0.1:5903', LocalPort: 6004, Status: 'active',
+        IsEncrypted: true, BytesSent: 0, BytesReceived: 0,
+      },
+    ]);
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('Node 1'));
+    await screen.findByText('Running Applications');
+
+    const rowFor = async (port) =>
+      (await screen.findAllByText(`localhost:${port}`, { selector: 'code' }))[0].closest('.tunnel-item');
+
+    const tcpRow = await rowFor(6001);
+    expect(tcpRow).not.toBeNull();
+    expect(within(tcpRow).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    expect(within(tcpRow).queryByTitle('Open Built-in VNC Viewer')).not.toBeInTheDocument();
+
+    const vncRow = await rowFor(6002);
+    expect(within(vncRow).getByTitle('Open Built-in VNC Viewer')).toBeInTheDocument();
+    expect(within(vncRow).queryByTitle('Open External VNC Viewer')).not.toBeInTheDocument();
+
+    const vncTcpRow = await rowFor(6003);
+    expect(within(vncTcpRow).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    expect(within(vncTcpRow).queryByTitle('Open Built-in VNC Viewer')).not.toBeInTheDocument();
+
+    const unknownRow = await rowFor(6004);
+    expect(within(unknownRow).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
+    expect(within(unknownRow).getByTitle('Open Built-in VNC Viewer')).toBeInTheDocument();
   });
 
   it('clicking Hide All Tunnels dismisses the panel', async () => {

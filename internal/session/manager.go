@@ -49,8 +49,10 @@ type Tunnel struct {
 	TargetPort int
 	LocalPort  int
 	Type       string // "SSH", "VNC", "TCP"
-	// Protocol is the proxy protocol the tunnel was created with ("ssh",
-	// "vnc", "vnc-tcp", "tcp"); reuse matches on it (see ReuseTunnel).
+	// Protocol is the proxy protocol the tunnel was started with ("ssh",
+	// "vnc", "vnc-tcp", "tcp"). Type can't tell vnc (WebSocket, built-in
+	// viewer) from vnc-tcp (raw TCP, external viewer); reuse matches on it
+	// (see ReuseTunnel).
 	Protocol  string
 	CreatedAt time.Time
 	Cancel    context.CancelFunc

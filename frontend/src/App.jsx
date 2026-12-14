@@ -18,6 +18,7 @@ import TokenField from './components/TokenField';
 import { DeviceListSkeleton, ServicesListSkeleton, SshDetailsSkeleton } from './components/Skeleton';
 import { formatStatus, statusClass, isInteractive } from './utils/status';
 import { sessionsCounterText, sessionsTooltipText, tunnelSlotText, ourSlotCount } from './utils/edgeViewSlots';
+import { vncViewersFor, protocolOf } from './vnc/tunnelViewers';
 import './App.css';
 
 // Simple component to display version info
@@ -962,6 +963,7 @@ function App() {
             nodeName: t.NodeName || selectedNode.name,
             projectId: t.ProjectID || selectedNode.project,
             type,
+            protocol: protocolOf(t),
             targetIP: ipPart || '',
             targetPort,
             localPort: t.LocalPort,
@@ -1101,6 +1103,7 @@ function App() {
             nodeName: t.NodeName || '',
             projectId: t.ProjectID || '',
             type,
+            protocol: protocolOf(t),
             targetIP: ipPart || '',
             targetPort,
             localPort: t.LocalPort,
@@ -1766,13 +1769,17 @@ function App() {
   };
 
   // Tunnel management functions
-  const addTunnel = (type, targetIP, targetPort, localPort, tunnelId, username = '') => {
+  // `protocol` is what StartTunnel was asked for ('vnc' = WebSocket for the
+  // built-in viewer, 'vnc-tcp' = raw TCP for an external one). The next
+  // ListTunnels poll reports the same value as `Protocol`.
+  const addTunnel = (type, targetIP, targetPort, localPort, tunnelId, username = '', protocol = undefined) => {
     const tunnel = {
       id: tunnelId,
       nodeId: selectedNode?.id,
       nodeName: selectedNode?.name,
       projectId: selectedNode?.project,
       type,
+      protocol,
       targetIP,
       targetPort,
       localPort,
@@ -1946,7 +1953,7 @@ function App() {
       const tunnelId = result.tunnelId;
 
       logTunnelReady(result, `VNC tunnel active: localhost:${localPort} -> ${ip}:${port}`, localPort, `${ip}:${port}`);
-      addTunnel('VNC', ip, port, localPort, tunnelId);
+      addTunnel('VNC', ip, port, localPort, tunnelId, '', 'vnc');
 
       // Open VNC viewer window
       await openVncWindow({
@@ -4714,6 +4721,7 @@ Do you want to try connecting anyway?`)) {
                       <div className="tunnel-actions">
                         {tunnel.type === 'VNC' && (
                           <>
+                            {vncViewersFor(tunnel).external && (
                             <button
                               className="icon-btn"
                               title="Open External VNC Viewer"
@@ -4722,6 +4730,8 @@ Do you want to try connecting anyway?`)) {
                             >
                               <ExternalLink size={14} />
                             </button>
+                            )}
+                            {vncViewersFor(tunnel).builtIn && (
                             <button
                               className="icon-btn"
                               title="Open Built-in VNC Viewer"
@@ -4735,6 +4745,7 @@ Do you want to try connecting anyway?`)) {
                             >
                               <Monitor size={14} />
                             </button>
+                            )}
                           </>
                         )}
                         {tunnel.type === 'SSH' && (
@@ -4872,6 +4883,7 @@ Do you want to try connecting anyway?`)) {
                       <div className="tunnel-actions">
                         {tunnel.type === 'VNC' && (
                           <>
+                            {vncViewersFor(tunnel).external && (
                             <button
                               className="icon-btn"
                               title="Open External VNC Viewer"
@@ -4880,6 +4892,8 @@ Do you want to try connecting anyway?`)) {
                             >
                               <ExternalLink size={14} />
                             </button>
+                            )}
+                            {vncViewersFor(tunnel).builtIn && (
                             <button
                               className="icon-btn"
                               title="Open Built-in VNC Viewer"
@@ -4893,6 +4907,7 @@ Do you want to try connecting anyway?`)) {
                             >
                               <Monitor size={14} />
                             </button>
+                            )}
                           </>
                         )}
                         {tunnel.type === 'SSH' && (
@@ -6199,7 +6214,7 @@ Do you want to try connecting anyway?`)) {
                                                 const port = result.port || result;
                                                 const tunnelId = result.tunnelId;
                                                 logTunnelReady(result, `VNC tunnel active on localhost:${port}`, port, `${vncTarget}:${app.vncPort}`);
-                                                addTunnel('VNC', vncTarget, app.vncPort, port, tunnelId);
+                                                addTunnel('VNC', vncTarget, app.vncPort, port, tunnelId, '', 'vnc');
 
                                                 // Open VNC in new window
                                                 await openVncWindow({
@@ -6250,7 +6265,7 @@ Do you want to try connecting anyway?`)) {
                                                 const port = result.port || result;
                                                 const tunnelId = result.tunnelId;
                                                 logTunnelReady(result, `VNC tunnel active on localhost:${port}`, port, `${vncTarget}:${app.vncPort}`);
-                                                addTunnel('VNC', vncTarget, app.vncPort, port, tunnelId);
+                                                addTunnel('VNC', vncTarget, app.vncPort, port, tunnelId, '', 'vnc-tcp');
                                                 setHighlightTunnels(true);
                                                 setTimeout(() => setHighlightTunnels(false), 2000);
                                                 addLog(
