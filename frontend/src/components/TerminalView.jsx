@@ -1,10 +1,10 @@
 import { useRef, useState, useEffect } from 'react';
 import { getBackendPort, closeCurrentWindow, CloseTunnel, EmitTunnelClosing, SetTunnelAutoClose } from '../tauriAPI';
-import { Terminal } from 'xterm';
-import { FitAddon } from 'xterm-addon-fit';
-import { WebLinksAddon } from 'xterm-addon-web-links';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 import { X, Unplug } from 'lucide-react';
-import 'xterm/css/xterm.css';
+import '@xterm/xterm/css/xterm.css';
 
 const TerminalView = ({ port }) => {
     const terminalRef = useRef(null);
@@ -61,7 +61,7 @@ const TerminalView = ({ port }) => {
                 background: '#ffffff',
                 foreground: '#1d1d1f',
                 cursor: '#007aff',
-                selection: 'rgba(0, 122, 255, 0.3)',
+                selectionBackground: 'rgba(0, 122, 255, 0.3)',
                 black: '#1d1d1f',
                 red: '#ff3b30',
                 green: '#34c759',
@@ -74,7 +74,7 @@ const TerminalView = ({ port }) => {
                 background: '#1e1e1e',
                 foreground: '#ffffff',
                 cursor: '#58a6ff',
-                selection: 'rgba(88, 166, 255, 0.3)',
+                selectionBackground: 'rgba(88, 166, 255, 0.3)',
             };
         }
     }, [theme]);
@@ -91,7 +91,7 @@ const TerminalView = ({ port }) => {
                 background: '#ffffff',
                 foreground: '#1d1d1f',
                 cursor: '#007aff',
-                selection: 'rgba(0, 122, 255, 0.3)',
+                selectionBackground: 'rgba(0, 122, 255, 0.3)',
                 black: '#1d1d1f',
                 red: '#ff3b30',
                 green: '#34c759',
@@ -104,7 +104,7 @@ const TerminalView = ({ port }) => {
                 background: '#1e1e1e',
                 foreground: '#ffffff',
                 cursor: '#58a6ff',
-                selection: 'rgba(88, 166, 255, 0.3)',
+                selectionBackground: 'rgba(88, 166, 255, 0.3)',
             },
         });
 

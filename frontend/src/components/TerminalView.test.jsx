@@ -1,10 +1,10 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, beforeEach, afterEach, expect } from 'vitest';
 
-vi.mock('xterm', () => ({ Terminal: vi.fn() }));
-vi.mock('xterm-addon-fit', () => ({ FitAddon: vi.fn() }));
-vi.mock('xterm-addon-web-links', () => ({ WebLinksAddon: vi.fn() }));
-vi.mock('xterm/css/xterm.css', () => ({}));
+vi.mock('@xterm/xterm', () => ({ Terminal: vi.fn() }));
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: vi.fn() }));
+vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: vi.fn() }));
+vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
 
 vi.mock('../tauriAPI', () => ({
     getBackendPort: vi.fn().mockResolvedValue(8080),
