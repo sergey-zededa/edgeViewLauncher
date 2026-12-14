@@ -1782,8 +1782,20 @@ function App() {
       bytesReceived: 0,
       lastActivity: 0
     };
-    setActiveTunnels(prev => [...prev, tunnel]);
+    // A reused tunnel is already listed (or arrives with the next poll):
+    // never add a second row for the same id.
+    setActiveTunnels(prev => (tunnelId && prev.some(t => t.id === tunnelId)) ? prev : [...prev, tunnel]);
     return tunnel;
+  };
+
+  // Log line for a tunnel StartTunnel resolved. The backend reuses an open
+  // tunnel to the same target (`reused: true`) instead of opening another.
+  const logTunnelReady = (result, activeMsg, localPort, target) => {
+    if (result?.reused) {
+      addLog(`Reusing open tunnel: localhost:${localPort} -> ${target}`, 'success');
+    } else {
+      addLog(activeMsg, 'success');
+    }
   };
 
   const startCustomTunnel = async () => {
@@ -1826,7 +1838,7 @@ function App() {
       const localPort = result.port || result;
       const tunnelId = result.tunnelId;
 
-      addLog(`TCP tunnel active: localhost:${localPort} -> ${ip}:${port}`, 'success');
+      logTunnelReady(result, `TCP tunnel active: localhost:${localPort} -> ${ip}:${port}`, localPort, `${ip}:${port}`);
       addTunnel('TCP', ip, port, localPort, tunnelId);
       setHighlightTunnels(true);
       setTimeout(() => setHighlightTunnels(false), 2000);
@@ -1883,7 +1895,7 @@ function App() {
       const localPort = result.port || result;
       const tunnelId = result.tunnelId;
 
-      addLog(`TCP tunnel active: localhost:${localPort} -> ${ip}:${port}`, 'success');
+      logTunnelReady(result, `TCP tunnel active: localhost:${localPort} -> ${ip}:${port}`, localPort, `${ip}:${port}`);
       addTunnel('TCP', ip, port, localPort, tunnelId);
       setHighlightTunnels(true);
       setTimeout(() => setHighlightTunnels(false), 2000);
@@ -1925,14 +1937,15 @@ function App() {
         } catch (e) { /* ignore */ }
       }, 500);
 
-      const result = await StartTunnel(selectedNode.id, ip, port, 'vnc');
+      // Feeds a launcher VNC window: the tunnel closes with the window.
+      const result = await StartTunnel(selectedNode.id, ip, port, 'vnc', { autoClose: true });
       clearInterval(pollInterval);
       pollInterval = null;
 
       const localPort = result.port || result;
       const tunnelId = result.tunnelId;
 
-      addLog(`VNC tunnel active: localhost:${localPort} -> ${ip}:${port}`, 'success');
+      logTunnelReady(result, `VNC tunnel active: localhost:${localPort} -> ${ip}:${port}`, localPort, `${ip}:${port}`);
       addTunnel('VNC', ip, port, localPort, tunnelId);
 
       // Open VNC viewer window
@@ -1986,14 +1999,15 @@ function App() {
         } catch (e) { /* ignore */ }
       }, 500);
 
-      const result = await StartTunnel(selectedNode.id, ip, 22);
+      // Feeds the built-in terminal window: the tunnel closes with the window.
+      const result = await StartTunnel(selectedNode.id, ip, 22, undefined, { autoClose: true });
       clearInterval(pollInterval);
       pollInterval = null;
 
       const localPort = result.port || result;
       const tunnelId = result.tunnelId;
 
-      addLog(`SSH tunnel active: localhost:${localPort} -> ${ip}:22`, 'success');
+      logTunnelReady(result, `SSH tunnel active: localhost:${localPort} -> ${ip}:22`, localPort, `${ip}:22`);
       addTunnel('SSH', ip, 22, localPort, tunnelId, username);
 
       // Open built-in terminal
@@ -2058,14 +2072,17 @@ function App() {
         } catch (e) { /* ignore */ }
       }, 500);
 
-      const result = await StartTunnel(selectedNode.id, sshTarget, targetPort);
+      // Only the built-in terminal is a launcher window on the tunnel; the
+      // native-terminal and tunnel-only modes outlive any window.
+      const result = await StartTunnel(selectedNode.id, sshTarget, targetPort, undefined,
+        mode === 'builtin' ? { autoClose: true } : {});
       clearInterval(pollInterval);
       pollInterval = null;
 
       const localPort = result.port || result;
       const tunnelId = result.tunnelId;
 
-      addLog(`SSH tunnel active on localhost:${localPort}`, 'success');
+      logTunnelReady(result, `SSH tunnel active on localhost:${localPort}`, localPort, `${sshTarget}:${targetPort}`);
       addTunnel('SSH', sshTarget, targetPort, localPort, tunnelId, sshUser);
       setHighlightTunnels(true);
       setTimeout(() => setHighlightTunnels(false), 2000);
@@ -2528,6 +2545,10 @@ Do you want to try connecting anyway?`)) {
       const result = await ConnectToNode(nodeId, useInApp, targetIP);
 
       const { port, tunnelId } = result;
+
+      if (result.reused) {
+        addLog(`Reusing open tunnel: localhost:${port} -> ${targetIP || 'EVE-OS'}:22`, 'success');
+      }
 
       if (!port) {
         console.error("Could not determine port from result:", result);
@@ -6173,10 +6194,11 @@ Do you want to try connecting anyway?`)) {
                                                 setGlobalStatus({ type: 'loading', message: `Starting VNC tunnel to localhost:${app.vncPort}...` });
                                                 const vncTarget = 'localhost';
                                                 addLog(`Starting VNC tunnel to ${vncTarget}:${app.vncPort}...`, 'info');
-                                                const result = await StartTunnel(selectedNode.id, vncTarget, app.vncPort, 'vnc');
+                                                // Feeds a launcher VNC window: the tunnel closes with the window.
+                                                const result = await StartTunnel(selectedNode.id, vncTarget, app.vncPort, 'vnc', { autoClose: true });
                                                 const port = result.port || result;
                                                 const tunnelId = result.tunnelId;
-                                                addLog(`VNC tunnel active on localhost:${port}`, 'success');
+                                                logTunnelReady(result, `VNC tunnel active on localhost:${port}`, port, `${vncTarget}:${app.vncPort}`);
                                                 addTunnel('VNC', vncTarget, app.vncPort, port, tunnelId);
 
                                                 // Open VNC in new window
@@ -6227,7 +6249,7 @@ Do you want to try connecting anyway?`)) {
                                                 const result = await StartTunnel(selectedNode.id, vncTarget, app.vncPort, 'vnc-tcp');
                                                 const port = result.port || result;
                                                 const tunnelId = result.tunnelId;
-                                                addLog(`VNC tunnel active on localhost:${port}`, 'success');
+                                                logTunnelReady(result, `VNC tunnel active on localhost:${port}`, port, `${vncTarget}:${app.vncPort}`);
                                                 addTunnel('VNC', vncTarget, app.vncPort, port, tunnelId);
                                                 setHighlightTunnels(true);
                                                 setTimeout(() => setHighlightTunnels(false), 2000);

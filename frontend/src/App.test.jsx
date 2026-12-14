@@ -389,8 +389,9 @@ describe('App configuration and tunnels', () => {
     const builtinOption = await screen.findByText('Open in Built-in Viewer');
     fireEvent.click(builtinOption);
 
+    // The built-in viewer is a launcher window on the tunnel: ask for auto-close.
     await waitFor(() => {
-      expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc');
+      expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc', { autoClose: true });
     });
 
     expect(openExternal).not.toHaveBeenCalled();
@@ -403,6 +404,53 @@ describe('App configuration and tunnels', () => {
     expect(withinSection.getByText('VNC')).toBeInTheDocument();
     expect(withinSection.getByText(/localhost:6000/)).toBeInTheDocument();
     expect(withinSection.getByText(/TX: 0 B/)).toBeInTheDocument();
+
+    // A second click reuses the open tunnel: no second row, a log line instead.
+    electronAPI.StartTunnel.mockResolvedValueOnce({ port: 6000, tunnelId: 'tunnel-1', reused: true, autoClose: true });
+    fireEvent.click(within(appRow).getByRole('button', { name: /\bconnect\b/i }));
+    fireEvent.click((await screen.findByText('Launch VNC')).closest('.option-btn'));
+    fireEvent.click(await screen.findByText('Open in Built-in Viewer'));
+
+    await waitFor(() => expect(electronAPI.openVncWindow).toHaveBeenCalledTimes(2));
+    expect(electronAPI.StartTunnel).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(/Reusing open tunnel: localhost:6000 -> localhost:5900/)).toBeInTheDocument();
+    const section = screen.getByText('Active Tunnels').closest('.active-tunnels-section');
+    expect(within(section).getAllByText('VNC')).toHaveLength(1);
+  });
+
+  it('a VNC tunnel for an external client does not ask for auto-close', async () => {
+    const validToken = `ENT1234:${'A'.repeat(171)}`;
+    const config = {
+      baseUrl: 'https://cluster.example',
+      apiToken: validToken,
+      clusters: [{ name: 'Prod', baseUrl: 'https://cluster.example', apiToken: validToken }],
+      activeCluster: 'Prod',
+      recentDevices: [],
+    };
+    electronAPI.GetSettings.mockResolvedValue(config);
+    electronAPI.SecureStorageGetSettings.mockResolvedValue(config);
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache(
+      [{ id: 'node-1', name: 'Node 1', status: 'online', project: 'proj-1' }],
+      [{ id: 'proj-1', name: 'Project 1' }]
+    ));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([
+      { name: 'App 1', vncPort: 5900, ips: ['10.0.0.1'], pid: 1234, status: 'RUN_STATE_ONLINE' },
+    ]));
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled', expiry: Math.floor(Date.now() / 1000) + 3600 });
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('Node 1'));
+    await screen.findByText('Running Applications');
+    const appRow = screen.getByText('App 1').closest('.service-item');
+    fireEvent.click(within(appRow).getByRole('button', { name: /\bconnect\b/i }));
+    fireEvent.click((await screen.findByText('Launch VNC')).closest('.option-btn'));
+    fireEvent.click(await screen.findByText('Use External Client'));
+
+    await waitFor(() => {
+      expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc-tcp');
+    });
+    expect(electronAPI.openVncWindow).not.toHaveBeenCalled();
   });
 
   it('renders Activity Log section when a node is selected', async () => {

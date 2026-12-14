@@ -241,6 +241,10 @@ func newTestApp(client zededaAPI, sessMgr sessionAPI) *App {
 type fakeSessionManager struct {
 	cached  map[string]*session.CachedSession
 	tunnels map[string]*session.Tunnel
+	// reuseRefused lists tunnel IDs ReuseTunnel refuses (one a lifecycle
+	// timer is closing right now).
+	reuseRefused map[string]bool
+	autoCloseSet []string // "tunnelID=bool" per SetTunnelAutoClose call
 
 	startProxyPort int
 	startProxyID   string
@@ -343,6 +347,28 @@ func (m *fakeSessionManager) InvalidateSession(nodeID string) {
 
 func (m *fakeSessionManager) ProbeSlots(ctx context.Context, cfg *zededa.SessionConfig) *session.SlotSummary {
 	return session.NewManager().ProbeSlots(ctx, cfg)
+}
+
+// ReuseTunnel claims a tunnel by ID the way the real manager does (active,
+// same node; reuseRefused models one that is closing). Target-matching
+// queries find nothing, so callers create new tunnels.
+func (m *fakeSessionManager) ReuseTunnel(q session.TunnelQuery, autoClose *bool) (*session.Tunnel, bool) {
+	if q.ID == "" || m.reuseRefused[q.ID] {
+		return nil, false
+	}
+	t, ok := m.tunnels[q.ID]
+	if !ok || t.NodeID != q.NodeID || t.Status != "active" {
+		return nil, false
+	}
+	return t, true
+}
+
+func (m *fakeSessionManager) SetTunnelAutoClose(tunnelID string, autoClose bool) error {
+	if _, ok := m.tunnels[tunnelID]; !ok && tunnelID != m.startProxyID {
+		return fmt.Errorf("tunnel %s not found", tunnelID)
+	}
+	m.autoCloseSet = append(m.autoCloseSet, fmt.Sprintf("%s=%v", tunnelID, autoClose))
+	return nil
 }
 
 func (m *fakeSessionManager) StartCollectInfo(nodeID string) (string, error) {

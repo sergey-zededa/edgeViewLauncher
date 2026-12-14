@@ -240,7 +240,7 @@
         // noVNC 1.7.x removed the "./lib/rfb" subpath export — only the
         // package root is exposed, with RFB as the default export.
         import RFB from '@novnc/novnc';
-        import { resizeWindow, closeCurrentWindow, CloseTunnel } from './src/tauriAPI.js';
+        import { resizeWindow, closeCurrentWindow, CloseTunnel, SetTunnelAutoClose } from './src/tauriAPI.js';
 
         const urlParams = new URLSearchParams(window.location.search);
         const port = urlParams.get('port');
@@ -474,7 +474,16 @@
         }
 
         // Close window button
-        document.getElementById('btn-close').addEventListener('click', () => {
+        // Leave Tunnel Open: switch the tunnel's auto-close off first so it
+        // outlives this window (best effort: close the window regardless).
+        document.getElementById('btn-close').addEventListener('click', async () => {
+            if (tunnelId) {
+                try {
+                    await SetTunnelAutoClose(tunnelId, false);
+                } catch (err) {
+                    console.error('Failed to keep tunnel open:', err);
+                }
+            }
             closeCurrentWindow().catch(() => window.close());
         });
     </script>
