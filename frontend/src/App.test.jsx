@@ -9,7 +9,8 @@ vi.mock('./components/VncViewer', () => ({
 
 vi.mock('./components/Tooltip', () => ({
   __esModule: true,
-  default: ({ children }) => <span>{children}</span>,
+  // Expose plain-text tooltips so tests can assert on their content.
+  default: ({ children, text }) => <span data-tooltip={typeof text === 'string' ? text : undefined}>{children}</span>,
 }));
 
 vi.mock('./components/UpdateBanner', () => ({
@@ -388,8 +389,9 @@ describe('App configuration and tunnels', () => {
     const builtinOption = await screen.findByText('Open in Built-in Viewer');
     fireEvent.click(builtinOption);
 
+    // The built-in viewer is a launcher window on the tunnel: ask for auto-close.
     await waitFor(() => {
-      expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc');
+      expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc', { autoClose: true });
     });
 
     expect(openExternal).not.toHaveBeenCalled();
@@ -406,9 +408,21 @@ describe('App configuration and tunnels', () => {
     // A 'vnc' tunnel is a WebSocket server: only the built-in viewer can use it.
     expect(withinSection.getByTitle('Open Built-in VNC Viewer')).toBeInTheDocument();
     expect(withinSection.queryByTitle('Open External VNC Viewer')).not.toBeInTheDocument();
+
+    // A second click reuses the open tunnel: no second row, a log line instead.
+    electronAPI.StartTunnel.mockResolvedValueOnce({ port: 6000, tunnelId: 'tunnel-1', reused: true, autoClose: true });
+    fireEvent.click(within(appRow).getByRole('button', { name: /\bconnect\b/i }));
+    fireEvent.click((await screen.findByText('Launch VNC')).closest('.option-btn'));
+    fireEvent.click(await screen.findByText('Open in Built-in Viewer'));
+
+    await waitFor(() => expect(electronAPI.openVncWindow).toHaveBeenCalledTimes(2));
+    expect(electronAPI.StartTunnel).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(/Reusing open tunnel: localhost:6000 -> localhost:5900/)).toBeInTheDocument();
+    const section = screen.getByText('Active Tunnels').closest('.active-tunnels-section');
+    expect(within(section).getAllByText('VNC')).toHaveLength(1);
   });
 
-  it('a vnc-tcp tunnel row offers only the external VNC viewer', async () => {
+  it('a VNC tunnel for an external client does not ask for auto-close', async () => {
     const validToken = `ENT1234:${'A'.repeat(171)}`;
     const config = {
       baseUrl: 'https://cluster.example',
@@ -419,8 +433,10 @@ describe('App configuration and tunnels', () => {
     };
     electronAPI.GetSettings.mockResolvedValue(config);
     electronAPI.SecureStorageGetSettings.mockResolvedValue(config);
-    const node = { id: 'node-1', name: 'Node 1', status: 'online', project: 'proj-1' };
-    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node], [{ id: 'proj-1', name: 'Project 1' }]));
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache(
+      [{ id: 'node-1', name: 'Node 1', status: 'online', project: 'proj-1' }],
+      [{ id: 'proj-1', name: 'Project 1' }]
+    ));
     electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([
       { name: 'App 1', vncPort: 5900, ips: ['10.0.0.1'], pid: 1234, status: 'RUN_STATE_ONLINE' },
     ]));
@@ -430,7 +446,6 @@ describe('App configuration and tunnels', () => {
     render(<App />);
     fireEvent.click(await screen.findByText('Node 1'));
     await screen.findByText('Running Applications');
-
     const appRow = screen.getByText('App 1').closest('.service-item');
     fireEvent.click(within(appRow).getByRole('button', { name: /\bconnect\b/i }));
     fireEvent.click((await screen.findByText('Launch VNC')).closest('.option-btn'));
@@ -439,7 +454,9 @@ describe('App configuration and tunnels', () => {
     await waitFor(() => {
       expect(electronAPI.StartTunnel).toHaveBeenCalledWith('node-1', 'localhost', 5900, 'vnc-tcp');
     });
+    expect(electronAPI.openVncWindow).not.toHaveBeenCalled();
 
+    // A vnc-tcp tunnel is raw TCP: only an external viewer can use it.
     const section = (await screen.findByText('Active Tunnels')).closest('.active-tunnels-section');
     await waitFor(() => {
       expect(within(section).getByTitle('Open External VNC Viewer')).toBeInTheDocument();
@@ -519,6 +536,11 @@ describe('App configuration and tunnels', () => {
 
     const resetButton = await screen.findByTitle('Restart EdgeView session');
     fireEvent.click(resetButton);
+
+    // Reset asks for confirmation first (it drops every EdgeView session).
+    const dialog = (await screen.findByRole('heading', { name: 'Reset EdgeView' })).closest('.modal-container');
+    expect(electronAPI.ResetEdgeView).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: /reset edgeview/i }));
 
     await waitFor(() => {
       expect(screen.getByTestId('global-status-banner-mock')).toBeInTheDocument();
@@ -1654,6 +1676,48 @@ describe('Status bar and global tunnels', () => {
     expect(electronAPI.EmitTunnelsChanged).not.toHaveBeenCalled();
   });
 
+  it('tunnel rows show the EdgeView slot and attached clients, without a slot in single-instance mode', async () => {
+    electronAPI.GetSettings.mockResolvedValue(configWithToken);
+    electronAPI.SecureStorageGetSettings.mockResolvedValue(configWithToken);
+
+    const node = { id: 'node-1', name: 'Node 1', status: 'online', project: 'proj-1' };
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node], [{ id: 'proj-1', name: 'Project 1' }]));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([]));
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled' });
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+    electronAPI.ListTunnels.mockResolvedValue([
+      {
+        ID: 'tun-1', NodeID: 'node-1', NodeName: 'Node 1', Type: 'VNC',
+        TargetIP: '10.0.0.1:5900', LocalPort: 6001, Status: 'active',
+        IsEncrypted: false, BytesSent: 0, BytesReceived: 0, InstID: 2, ActiveClients: 1,
+      },
+      {
+        ID: 'tun-2', NodeID: 'node-1', NodeName: 'Node 1', Type: 'SSH',
+        TargetIP: '10.0.0.1:22', LocalPort: 6002, Status: 'active',
+        IsEncrypted: false, BytesSent: 0, BytesReceived: 0, InstID: 3, ActiveClients: 0,
+      },
+      {
+        ID: 'tun-3', NodeID: 'node-2', NodeName: 'Node 2', Type: 'TCP',
+        TargetIP: '10.0.0.2:8080', LocalPort: 6003, Status: 'active',
+        IsEncrypted: false, BytesSent: 0, BytesReceived: 0, InstID: 0, ActiveClients: 2,
+      },
+    ]);
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('Node 1'));
+    await screen.findByText('Running Applications');
+
+    const deviceSection = (await screen.findByText('Active Tunnels')).closest('.active-tunnels-section');
+    await waitFor(() => expect(within(deviceSection).getByText('Slot 2 · 1 client')).toBeInTheDocument());
+    expect(within(deviceSection).getByText('Slot 3 · no client')).toHaveClass('tunnel-slot-info');
+
+    fireEvent.click(await screen.findByText('All Tunnels'));
+    const globalSection = (await screen.findByText('All Active Tunnels')).closest('.active-tunnels-section');
+    await waitFor(() => expect(within(globalSection).getByText('2 clients')).toBeInTheDocument());
+    expect(within(globalSection).getByText('Slot 2 · 1 client')).toBeInTheDocument();
+    expect(within(globalSection).queryByText(/Slot 0/)).not.toBeInTheDocument();
+  });
+
   it('polled VNC tunnel rows offer only the viewer their protocol supports', async () => {
     electronAPI.GetSettings.mockResolvedValue(configWithToken);
     electronAPI.SecureStorageGetSettings.mockResolvedValue(configWithToken);
@@ -2111,6 +2175,65 @@ describe('EdgeView session controls', () => {
     expect(screen.queryByText('Disconnect EdgeView Session')).not.toBeInTheDocument();
     expect(electronAPI.DisconnectEdgeView).not.toHaveBeenCalled();
     expect(screen.getByText('Activated')).toBeInTheDocument();
+  });
+
+  it('Reset EdgeView asks for confirmation, explains it drops every session, then resets', async () => {
+    const node = { id: 'node-1', name: 'EV-Test', status: 'online', project: 'proj-1' };
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node]));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([]));
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled', cloudSession: 'live', maxSessions: 3, expiry: String(Math.floor(Date.now() / 1000) + 3600) });
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+    electronAPI.GetEdgeViewSessions.mockResolvedValue({
+      available: true, maxSessions: 3, inUse: 2, free: 1, offline: 0, unknown: 0, ours: 1,
+      slots: [
+        { inst: 1, state: 'busy', ours: true, holders: [{ tunnelId: 't1', type: 'VNC', targetIP: '10.1.2.3', targetPort: 5900, activeClients: 1 }] },
+        { inst: 2, state: 'busy', ours: false, holders: [] },
+        { inst: 3, state: 'free', ours: false, holders: [] },
+      ],
+    });
+    electronAPI.ResetEdgeView.mockClear();
+
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByText('EV-Test'));
+      await screen.findByText('Activated');
+      await screen.findByText('2 / 3 in use · 1 yours');
+
+      fireEvent.click(screen.getByTitle('Restart EdgeView session'));
+      const dialog = (await screen.findByRole('heading', { name: 'Reset EdgeView' })).closest('.modal-container');
+      expect(dialog).toHaveTextContent(/drops all of its EdgeView sessions, including other users' sessions and the ZEDEDA web console/);
+      expect(within(dialog).getByTestId('reset-edgeview-counts')).toHaveTextContent("2 sessions in use right now; 1 of them is this launcher's tunnel.");
+      expect(dialog).toHaveTextContent(/can't reset a single VM's session or disconnect another user's session/);
+      expect(electronAPI.ResetEdgeView).not.toHaveBeenCalled();
+
+      fireEvent.click(within(dialog).getByRole('button', { name: /reset edgeview/i }));
+      await waitFor(() => expect(electronAPI.ResetEdgeView).toHaveBeenCalledWith('node-1'));
+      expect(screen.queryByRole('heading', { name: 'Reset EdgeView' })).not.toBeInTheDocument();
+    } finally {
+      electronAPI.GetEdgeViewSessions.mockReset();
+      electronAPI.GetEdgeViewSessions.mockResolvedValue(null);
+    }
+  });
+
+  it('Reset EdgeView does nothing when the confirmation is cancelled', async () => {
+    const node = { id: 'node-1', name: 'EV-Test', status: 'online', project: 'proj-1' };
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node]));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([]));
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled', expiry: String(Math.floor(Date.now() / 1000) + 3600) });
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+    electronAPI.ResetEdgeView.mockClear();
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('EV-Test'));
+    await screen.findByText('Activated');
+    fireEvent.click(screen.getByTitle('Restart EdgeView session'));
+    const dialog = (await screen.findByRole('heading', { name: 'Reset EdgeView' })).closest('.modal-container');
+    // Without slot data it counts this launcher's tunnels instead.
+    expect(within(dialog).getByTestId('reset-edgeview-counts')).toHaveTextContent('This launcher has 0 open tunnels on this device.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByRole('heading', { name: 'Reset EdgeView' })).not.toBeInTheDocument();
+    expect(electronAPI.ResetEdgeView).not.toHaveBeenCalled();
   });
 
   it('Connect starts an EdgeView session on the controller when there is none', async () => {
@@ -2610,6 +2733,41 @@ describe('EdgeView status grid: encryption and sessions', () => {
     expect(electronAPI.GetEdgeViewSessions).toHaveBeenCalledWith('node-1');
     expect(screen.queryByText('MAX SESSIONS')).not.toBeInTheDocument();
     expect(screen.queryByText('INSTANCE')).not.toBeInTheDocument();
+  });
+
+  it('counts the slots this launcher holds and explains each slot in the tooltip', async () => {
+    electronAPI.GetEdgeViewSessions.mockResolvedValue(sessions({
+      inUse: 2, free: 0, offline: 1, ours: 1,
+      slots: [
+        { inst: 1, state: 'busy', ours: true, holders: [{ tunnelId: 't1', type: 'VNC', targetIP: '10.1.2.3', targetPort: 5900, activeClients: 1 }] },
+        { inst: 2, state: 'busy', ours: false, holders: [] },
+        { inst: 3, state: 'offline', ours: false, holders: [] },
+      ],
+    }));
+    await openDevice();
+    await waitFor(() => expect(valueOf('SESSIONS')).toHaveTextContent('2 / 3 in use · 1 yours'));
+
+    const tip = screen.getByText('SESSIONS', { selector: '.status-label' }).closest('[data-tooltip]').getAttribute('data-tooltip');
+    expect(tip).toContain('Slot 1: yours — VNC 10.1.2.3:5900, 1 client');
+    expect(tip).toContain('Slot 2: in use by another client (web console, another launcher or user)');
+    expect(tip).toContain('Slot 3: device not connected');
+    expect(tip).toMatch(/Each open launcher tunnel holds one of the device's 3 EdgeView slots, even when nothing is connected to it/);
+    expect(tip).toMatch(/Close tunnels you don't need/);
+  });
+
+  it('omits "yours" when this launcher holds no slot', async () => {
+    electronAPI.GetEdgeViewSessions.mockResolvedValue(sessions({
+      slots: [
+        { inst: 1, state: 'busy', ours: false, holders: [] },
+        { inst: 2, state: 'free', ours: false, holders: [] },
+        { inst: 3, state: 'offline', ours: false, holders: [] },
+      ],
+    }));
+    await openDevice();
+    await waitFor(() => expect(valueOf('SESSIONS')).toHaveTextContent(/^1 \/ 3 in use$/));
+    const tip = screen.getByText('SESSIONS', { selector: '.status-label' }).closest('[data-tooltip]').getAttribute('data-tooltip');
+    expect(tip).toContain('Slot 2: free');
+    expect(tip).not.toContain('yours');
   });
 
   it('falls back to the max when the sessions call fails', async () => {

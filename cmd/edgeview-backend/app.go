@@ -79,6 +79,11 @@ type sessionAPI interface {
 	GetCollectInfoJob(jobID string) *session.CollectInfoJob
 	StartComposeDiagnostics(nodeID, appName, appIP, username, password string) (string, error)
 	GetComposeDiagnosticsJob(jobID string) *session.ComposeDiagnosticsJob
+	// ReuseTunnel claims an active tunnel matching q for a new consumer (see
+	// session.Manager.ReuseTunnel).
+	ReuseTunnel(q session.TunnelQuery, autoClose *bool) (*session.Tunnel, bool)
+	// SetTunnelAutoClose switches a tunnel's auto-close on or off.
+	SetTunnelAutoClose(tunnelID string, autoClose bool) error
 }
 
 // App struct
@@ -121,6 +126,61 @@ type App struct {
 	// reset runs, the controller briefly reports the session as ended between
 	// its stop and start; GetSSHStatus must not tear down tunnels for that.
 	resettingNodes sync.Map
+
+	// tunnelStarts serializes tunnel creation per target, so two concurrent
+	// requests for the same tunnel end with one tunnel (the second reuses
+	// the first's) instead of two EdgeView slots.
+	tunnelStarts keyedMutex
+}
+
+// keyedMutex is a set of mutexes addressed by key; the zero value is ready.
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*keyedLock
+}
+
+type keyedLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// Lock locks key and returns its unlock function.
+func (k *keyedMutex) Lock(key string) func() {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = make(map[string]*keyedLock)
+	}
+	l, ok := k.locks[key]
+	if !ok {
+		l = &keyedLock{}
+		k.locks[key] = l
+	}
+	l.refs++
+	k.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		k.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(k.locks, key)
+		}
+		k.mu.Unlock()
+	}
+}
+
+// TunnelResult is what starting (or reusing) a tunnel returns.
+type TunnelResult struct {
+	Port      int    `json:"port"`
+	TunnelID  string `json:"tunnelId"`
+	Reused    bool   `json:"reused"`
+	AutoClose bool   `json:"autoClose"`
+}
+
+// tunnelResult describes tunnel t as a TunnelResult.
+func tunnelResult(t *session.Tunnel, reused bool) *TunnelResult {
+	return &TunnelResult{Port: t.LocalPort, TunnelID: t.ID, Reused: reused, AutoClose: t.AutoClose()}
 }
 
 // NewApp creates a new App application struct
@@ -301,6 +361,11 @@ func (a *App) SaveSettings(clusters []config.ClusterConfig, activeCluster string
 	return config.Save(a.config)
 }
 
+// SetTunnelAutoClose switches a tunnel's auto-close on or off.
+func (a *App) SetTunnelAutoClose(tunnelID string, autoClose bool) error {
+	return a.sessionManager.SetTunnelAutoClose(tunnelID, autoClose)
+}
+
 // GetDeviceCache returns the current device/project cache.
 func (a *App) GetDeviceCache() *cache.ClusterCache {
 	return a.deviceCache.Get()
@@ -464,8 +529,25 @@ func (a *App) AddRecentDevice(nodeID string) {
 // proxy is restricted to that single management IP instead of probing every
 // candidate returned by the Cloud API.
 func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP string) (int, string, error) {
+	res, err := a.ConnectToNodeOpts(nodeID, useInAppTerminal, targetIP)
+	if err != nil {
+		return 0, "", err
+	}
+	return res.Port, res.TunnelID, nil
+}
+
+// ConnectToNodeOpts is ConnectToNode reporting whether an existing SSH tunnel
+// to the device was reused. An in-app terminal's tunnel (created or reused)
+// auto-closes once its window's clients are gone; a native terminal's does
+// not (reusing one for a native terminal switches auto-close off).
+func (a *App) ConnectToNodeOpts(nodeID string, useInAppTerminal bool, targetIP string) (*TunnelResult, error) {
 	fmt.Printf("ConnectToNode called for %s (In-App: %v, TargetIP: %q)\n", nodeID, useInAppTerminal, targetIP)
 	a.SetConnectionProgress(nodeID, "Initializing connection...")
+
+	// One SSH tunnel setup per device/IP at a time, so a concurrent request
+	// reuses the tunnel this one creates.
+	unlock := a.tunnelStarts.Lock(fmt.Sprintf("connect|%s|%s", nodeID, targetIP))
+	defer unlock()
 
 	ctx, releaseConnection := a.beginConnection(nodeID)
 	defer releaseConnection()
@@ -482,10 +564,15 @@ func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP strin
 		// after verifying the underlying tunnel is still alive. The teardown
 		// paths in session.Manager (CloseTunnel/FailTunnel) clear cached.Port
 		// when their tunnel dies, so cached.Port>0 normally implies liveness.
-		// This GetTunnel check is belt-and-braces against any future teardown
+		// The claim below is belt-and-braces against any future teardown
 		// path that forgets to invalidate the cache.
 		if !useInAppTerminal && cached.Port > 0 && cached.TunnelID != "" {
-			if t, exists := a.sessionManager.GetTunnel(cached.TunnelID); exists && t.Status == "active" {
+			// Claim it through ReuseTunnel, which pushes back a pending
+			// auto-close or idle close for the new terminal and refuses a
+			// tunnel that is closing right now: only a tunnel actually
+			// claimed is handed out.
+			native := false
+			if t, claimed := a.sessionManager.ReuseTunnel(session.TunnelQuery{ID: cached.TunnelID, NodeID: nodeID}, &native); claimed && t.LocalPort == cached.Port {
 				fmt.Printf("Reusing cached proxy on port %d (tunnel %s)\n", cached.Port, cached.TunnelID)
 				port = cached.Port
 				tunnelID = cached.TunnelID
@@ -546,7 +633,7 @@ func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP strin
 			if err != nil {
 				fmt.Printf("InitSession failed: %v\n", err)
 				a.SetConnectionProgress(nodeID, "Error: Failed to init session")
-				return 0, "", fmt.Errorf("failed to init session: %w", err)
+				return nil, fmt.Errorf("failed to init session: %w", err)
 			}
 			// fmt.Println("EdgeView enabled, script received.")
 
@@ -556,7 +643,7 @@ func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP strin
 			if err != nil {
 				fmt.Printf("ParseEdgeViewScript failed: %v\n", err)
 				a.SetConnectionProgress(nodeID, "Error: Failed to parse script")
-				return 0, "", fmt.Errorf("failed to parse script: %w", err)
+				return nil, fmt.Errorf("failed to parse script: %w", err)
 			}
 			// fmt.Printf("Script parsed. URL: %s\n", sessionConfig.URL)
 		}
@@ -613,6 +700,23 @@ func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP strin
 			fmt.Printf("DEBUG: Candidate IPs for SSH: %v\n", candidateIPs)
 		}
 
+		// An SSH tunnel to one of the device's management IPs (under the
+		// same EdgeView token) already exists: share it instead of taking
+		// another instance slot. Multiple SSH clients multiplex over it.
+		autoClose := useInAppTerminal
+		if t, ok := a.sessionManager.ReuseTunnel(session.TunnelQuery{
+			NodeID: nodeID, Hosts: candidateIPs, Port: 22, Protocol: "ssh", Token: sessionConfig.Token,
+		}, &autoClose); ok {
+			fmt.Printf("Reusing SSH tunnel %s on port %d for %s\n", t.ID, t.LocalPort, nodeID)
+			if a.connectionCancelled(ctx, nodeID) {
+				return nil, ctx.Err()
+			}
+			res := tunnelResult(t, true)
+			a.cacheConnectSession(nodeID, sessionConfig, useInAppTerminal, res)
+			a.SetConnectionProgress(nodeID, "Connected")
+			return res, nil
+		}
+
 		// Probe every candidate IP in parallel batches (sized by MaxInst) per
 		// round, instead of waterfalling 5 retries through one IP at a time.
 		// First IP to answer wins.
@@ -625,10 +729,10 @@ func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP strin
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				a.SetConnectionProgress(nodeID, "Cancelled")
-				return 0, "", err
+				return nil, err
 			}
 			a.SetConnectionProgress(nodeID, "Error: Connection failed on all interfaces")
-			return 0, "", fmt.Errorf("failed to start proxy on any candidate IP: %w", err)
+			return nil, fmt.Errorf("failed to start proxy on any candidate IP: %w", err)
 		}
 		fmt.Printf("Successfully connected via candidate set %v\n", candidateIPs)
 		if a.connectionCancelled(ctx, nodeID) {
@@ -637,27 +741,21 @@ func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP strin
 			if err := a.sessionManager.CloseTunnel(tunnelID); err != nil {
 				fmt.Printf("Warning: failed to close tunnel %s: %v\n", tunnelID, err)
 			}
-			return 0, "", ctx.Err()
+			return nil, ctx.Err()
 		}
 
-		// Cache the session config (always cache token/URL, cache port only for native terminal)
-		portToCache := 0
-		tunnelIDToCache := ""
-		if !useInAppTerminal {
-			portToCache = port
-			tunnelIDToCache = tunnelID
-		}
-		expiresAt := time.Now().Add(4*time.Hour + 50*time.Minute)
-		a.sessionManager.StoreCachedSession(nodeID, sessionConfig, portToCache, tunnelIDToCache, expiresAt)
+		res := &TunnelResult{Port: port, TunnelID: tunnelID}
 		if useInAppTerminal {
-			// fmt.Println("Session config cached (proxy will close with window)")
-		} else {
-			// fmt.Printf("Session and proxy cached until %s\n", expiresAt.Format(time.RFC3339))
+			// The in-app terminal window is this tunnel's only consumer.
+			if err := a.sessionManager.SetTunnelAutoClose(tunnelID, true); err == nil {
+				res.AutoClose = true
+			}
 		}
+		a.cacheConnectSession(nodeID, sessionConfig, useInAppTerminal, res)
 
 		// Return success values
 		a.SetConnectionProgress(nodeID, "Connected")
-		return port, tunnelID, nil
+		return res, nil
 	}
 
 	// Launch the terminal if requested
@@ -671,14 +769,81 @@ func (a *App) ConnectToNode(nodeID string, useInAppTerminal bool, targetIP strin
 	}
 
 	a.SetConnectionProgress(nodeID, "Connected")
-	return port, tunnelID, nil
+	res := &TunnelResult{Port: port, TunnelID: tunnelID, Reused: true}
+	if t, ok := a.sessionManager.GetTunnel(tunnelID); ok {
+		res.AutoClose = t.AutoClose()
+	}
+	return res, nil
+}
+
+// cacheConnectSession caches a ConnectToNode session: the token/URL always,
+// the proxy port only for a native terminal (an in-app terminal's proxy goes
+// away with its window).
+func (a *App) cacheConnectSession(nodeID string, cfg *zededa.SessionConfig, useInAppTerminal bool, res *TunnelResult) {
+	portToCache := 0
+	tunnelIDToCache := ""
+	if !useInAppTerminal {
+		portToCache = res.Port
+		tunnelIDToCache = res.TunnelID
+	}
+	expiresAt := time.Now().Add(4*time.Hour + 50*time.Minute)
+	a.sessionManager.StoreCachedSession(nodeID, cfg, portToCache, tunnelIDToCache, expiresAt)
 }
 
 // StartTunnel starts a TCP tunnel to a specific IP and port on the device
 // protocol is optional: "vnc", "ssh", "tcp". If empty, it's inferred from port.
 func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol string) (int, string, error) {
-	// callID := time.Now().UnixNano()
-	// fmt.Printf("StartTunnel[%d] called for %s -> %s:%d (protocol: %s)\n", callID, nodeID, targetIP, targetPort, protocol)
+	res, err := a.StartTunnelOpts(nodeID, targetIP, targetPort, protocol, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	return res.Port, res.TunnelID, nil
+}
+
+// inferTunnelProtocol defaults an empty protocol from the target port.
+func inferTunnelProtocol(protocol string, targetPort int) string {
+	if protocol != "" {
+		return protocol
+	}
+	if targetPort >= 5900 && targetPort <= 5999 {
+		return "vnc"
+	}
+	return "tcp"
+}
+
+// StartTunnelOpts is StartTunnel with tunnel reuse and auto-close. If an
+// active tunnel to the same device, target host, port and protocol exists
+// (under the current EdgeView token) it is returned with Reused set instead
+// of opening another one: each tunnel holds an EdgeView instance slot.
+// autoClose nil means false for a new tunnel and leaves a reused one alone;
+// false also switches a reused tunnel's auto-close off (a non-window consumer
+// now relies on it); true never switches an existing false on.
+func (a *App) StartTunnelOpts(nodeID, targetIP string, targetPort int, protocol string, autoClose *bool) (*TunnelResult, error) {
+	protocol = inferTunnelProtocol(protocol, targetPort)
+
+	// Serialize per target: a concurrent request for the same tunnel waits
+	// and then reuses this one's tunnel instead of opening a second.
+	unlock := a.tunnelStarts.Lock(fmt.Sprintf("tunnel|%s|%s|%d|%s", nodeID, targetIP, targetPort, protocol))
+	defer unlock()
+
+	reuse := func(token string) *TunnelResult {
+		t, ok := a.sessionManager.ReuseTunnel(session.TunnelQuery{
+			NodeID: nodeID, Hosts: []string{targetIP}, Port: targetPort, Protocol: protocol, Token: token,
+		}, autoClose)
+		if !ok {
+			return nil
+		}
+		fmt.Printf("Reusing tunnel %s on localhost:%d -> %s:%d\n", t.ID, t.LocalPort, targetIP, targetPort)
+		return tunnelResult(t, true)
+	}
+
+	// Reuse before beginConnection: claiming an existing tunnel must not
+	// cancel another in-flight connection attempt to this device.
+	if cached, ok := a.sessionManager.GetCachedSession(nodeID); ok && cached.Config != nil {
+		if res := reuse(cached.Config.Token); res != nil {
+			return res, nil
+		}
+	}
 
 	ctx, releaseConnection := a.beginConnection(nodeID)
 	defer releaseConnection()
@@ -712,7 +877,7 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 				// Since we are reusing an active session, let's refresh the expiry in our cache too.
 				newExpires := time.Now().Add(4*time.Hour + 50*time.Minute)
 				if a.connectionCancelled(ctx, nodeID) {
-					return 0, "", ctx.Err()
+					return nil, ctx.Err()
 				}
 
 				// Preserve port if reusing for same purpose (but here we are starting a new tunnel so port is dynamic)
@@ -734,17 +899,17 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 			// Try to create a new session
 			script, err := a.zededaClient.InitSession(nodeID)
 			if err != nil {
-				return 0, "", fmt.Errorf("no active session found and failed to create one: %w", err)
+				return nil, fmt.Errorf("no active session found and failed to create one: %w", err)
 			}
 
 			sessionConfig, err = a.zededaClient.ParseEdgeViewScript(script)
 			if err != nil {
-				return 0, "", fmt.Errorf("failed to parse session script: %w", err)
+				return nil, fmt.Errorf("failed to parse session script: %w", err)
 			}
 		}
 
 		if a.connectionCancelled(ctx, nodeID) {
-			return 0, "", ctx.Err()
+			return nil, ctx.Err()
 		}
 		expiresAt := time.Now().Add(4*time.Hour + 50*time.Minute)
 		a.sessionManager.StoreCachedSession(nodeID, sessionConfig, 0, "", expiresAt)
@@ -754,11 +919,11 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 		fmt.Println("DEBUG: Requesting EdgeView session...")
 	}
 
-	// Infer protocol if not specified
-	if protocol == "" {
-		protocol = "tcp"
-		if targetPort >= 5900 && targetPort <= 5999 {
-			protocol = "vnc"
+	// The cache was empty above and has just been filled from the
+	// controller: an existing tunnel under that token can still be reused.
+	if !ok {
+		if res := reuse(cached.Config.Token); res != nil {
+			return res, nil
 		}
 	}
 
@@ -780,7 +945,7 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if ctx.Err() != nil {
 			a.SetConnectionProgress(nodeID, "Cancelled")
-			return 0, "", ctx.Err()
+			return nil, ctx.Err()
 		}
 		fmt.Printf("DEBUG: Starting tunnel (attempt %d/%d)...\n", attempt, maxRetries)
 
@@ -788,18 +953,18 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 
 		if err == nil {
 			fmt.Printf("Tunnel started on localhost:%d -> %s (ID: %s)\n", port, target, tunnelID)
-			return port, tunnelID, nil
+			return a.newTunnelResult(port, tunnelID, autoClose), nil
 		}
 
 		if errors.Is(err, context.Canceled) {
 			a.SetConnectionProgress(nodeID, "Cancelled")
-			return 0, "", err
+			return nil, err
 		}
 
 		// External policy denial or an undecryptable E2E scheme — don't
 		// retry, return immediately with the user-friendly message
 		if errors.Is(err, session.ErrExternalPolicyDenied) || errors.Is(err, session.ErrE2EUnsupported) {
-			return 0, "", err
+			return nil, err
 		}
 
 		// Handle "no device online" specifically (or timeouts which might be same cause)
@@ -829,7 +994,7 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 				}
 
 				if a.connectionCancelled(ctx, nodeID) {
-					return 0, "", ctx.Err()
+					return nil, ctx.Err()
 				}
 				expiresAt := time.Now().Add(4*time.Hour + 50*time.Minute)
 				a.sessionManager.StoreCachedSession(nodeID, newConfig, 0, "", expiresAt)
@@ -841,11 +1006,11 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 				port, tunnelID, err = a.sessionManager.StartProxy(ctx, cached.Config, nodeID, target, protocol, onProgress)
 				if err == nil {
 					fmt.Printf("Tunnel started on localhost:%d -> %s (ID: %s) after session refresh\n", port, target, tunnelID)
-					return port, tunnelID, nil
+					return a.newTunnelResult(port, tunnelID, autoClose), nil
 				}
 				if errors.Is(err, context.Canceled) {
 					a.SetConnectionProgress(nodeID, "Cancelled")
-					return 0, "", err
+					return nil, err
 				}
 			} else {
 				// Standard backoff for intermediate attempts
@@ -855,7 +1020,7 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 				case <-ctx.Done():
 					timer.Stop()
 					a.SetConnectionProgress(nodeID, "Cancelled")
-					return 0, "", ctx.Err()
+					return nil, ctx.Err()
 				}
 				continue
 			}
@@ -865,7 +1030,21 @@ func (a *App) StartTunnel(nodeID, targetIP string, targetPort int, protocol stri
 		break
 	}
 
-	return 0, "", fmt.Errorf("failed to start tunnel after %d attempts: %w", maxRetries, err)
+	return nil, fmt.Errorf("failed to start tunnel after %d attempts: %w", maxRetries, err)
+}
+
+// newTunnelResult describes a freshly created tunnel, switching auto-close on
+// when requested.
+func (a *App) newTunnelResult(port int, tunnelID string, autoClose *bool) *TunnelResult {
+	res := &TunnelResult{Port: port, TunnelID: tunnelID}
+	if autoClose != nil && *autoClose {
+		if err := a.sessionManager.SetTunnelAutoClose(tunnelID, true); err != nil {
+			fmt.Printf("Warning: could not enable auto-close on tunnel %s: %v\n", tunnelID, err)
+		} else {
+			res.AutoClose = true
+		}
+	}
+	return res
 }
 
 // CloseTunnel closes a persistent tunnel
@@ -1313,13 +1492,16 @@ func (a *App) GetSSHStatus(nodeID string) *SSHStatus {
 // use. Available is false (and the counts zero) when the controller has no
 // live EdgeView session for the device or its token can't be read.
 type EdgeViewSessions struct {
-	Available   bool               `json:"available"`
-	MaxSessions int                `json:"maxSessions"`
-	InUse       int                `json:"inUse"`
-	Free        int                `json:"free"`
-	Offline     int                `json:"offline"`
-	Unknown     int                `json:"unknown"`
-	Slots       []session.SlotInfo `json:"slots"`
+	Available   bool `json:"available"`
+	MaxSessions int  `json:"maxSessions"`
+	InUse       int  `json:"inUse"`
+	Free        int  `json:"free"`
+	Offline     int  `json:"offline"`
+	Unknown     int  `json:"unknown"`
+	// Ours is how many slots this launcher's own tunnels hold (see each
+	// slot's holders).
+	Ours  int                `json:"ours"`
+	Slots []session.SlotInfo `json:"slots"`
 }
 
 // GetEdgeViewSessions reports EdgeView session usage for a device without
@@ -1359,6 +1541,7 @@ func (a *App) GetEdgeViewSessions(ctx context.Context, nodeID string) (*EdgeView
 		Free:        sum.Free,
 		Offline:     sum.Offline,
 		Unknown:     sum.Unknown,
+		Ours:        sum.Ours,
 		Slots:       sum.Slots,
 	}
 	if out.Slots == nil {

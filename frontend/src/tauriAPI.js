@@ -117,8 +117,30 @@ export const EnableExternalPolicy = (nodeId, enable) =>
 
 // ── Tunnels ───────────────────────────────────────────────────────────────────
 
-export const StartTunnel = (nodeId, targetIP, targetPort, protocol) =>
-    apiCall('/api/start-tunnel', 'POST', { nodeId, targetIP, targetPort, protocol }).then(r => r?.data);
+/**
+ * Start (or reuse) a tunnel to targetIP:targetPort on a device. Resolves
+ * `{ port, tunnelId, reused, autoClose }`: an active tunnel to the same
+ * device/target/protocol is returned (`reused: true`) instead of opening a
+ * second one, since every tunnel holds one of the device's EdgeView slots.
+ *
+ * `options.autoClose`: pass `true` only when a launcher window (VNC viewer,
+ * built-in terminal) is opened on the tunnel. The backend then closes it
+ * shortly after the window's last client disconnects, so a window closed from
+ * the title bar (or a crash) doesn't keep the slot.
+ */
+export const StartTunnel = (nodeId, targetIP, targetPort, protocol, options = {}) =>
+    apiCall('/api/start-tunnel', 'POST', {
+        nodeId, targetIP, targetPort, protocol,
+        ...(options.autoClose !== undefined ? { autoClose: !!options.autoClose } : {}),
+    }).then(r => r?.data);
+
+/**
+ * Switch a tunnel's auto-close on or off. Its only caller is the VNC /
+ * terminal window's "Close Window (Leave Tunnel Open)" button, which turns it
+ * off so the tunnel outlives the window. Resolves `{ tunnelId, autoClose }`.
+ */
+export const SetTunnelAutoClose = (tunnelId, autoClose) =>
+    apiCall(`/api/tunnel/${tunnelId}/auto-close`, 'POST', { autoClose: !!autoClose }).then(r => r?.data);
 
 /**
  * Per-slot EdgeView session usage for a device (which of the project's
@@ -303,7 +325,10 @@ export const startContainerShell = (nodeId, appName, containerName, shell, appTy
         appType, appIP,
         username: username || 'root',
         password: password || '',
-        appId: appId || ''
+        appId: appId || '',
+        // The shell opens in a built-in terminal window: let its tunnel
+        // close with the window.
+        autoClose: true
     }).then(async res => {
         if (!res?.success) throw new Error(res?.error || 'Failed to start container shell');
         const { port, tunnelId, execCommand } = res.data;

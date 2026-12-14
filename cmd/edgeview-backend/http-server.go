@@ -103,6 +103,9 @@ type ContainerShellRequest struct {
 	AppType       string `json:"appType,omitempty"`
 	AppIP         string `json:"appIP,omitempty"`
 	AppID         string `json:"appId,omitempty"` // Added for full container name resolution
+	// AutoClose closes the shell's tunnel once its terminal window's
+	// clients are gone (see handleStartTunnel).
+	AutoClose *bool `json:"autoClose,omitempty"`
 }
 
 func (s *HTTPServer) handleSearchNodes(w http.ResponseWriter, r *http.Request) {
@@ -128,16 +131,20 @@ func (s *HTTPServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	port, tunnelID, err := s.app.ConnectToNode(req.NodeID, req.UseInAppTerminal, req.TargetIP)
+	// An in-app terminal is window-backed: its tunnel auto-closes once the
+	// window's clients are gone (see ConnectToNodeOpts).
+	res, err := s.app.ConnectToNodeOpts(req.NodeID, req.UseInAppTerminal, req.TargetIP)
 	if err != nil {
 		s.sendError(w, err)
 		return
 	}
 
 	s.sendSuccess(w, map[string]interface{}{
-		"port":     port,
-		"tunnelId": tunnelID,
-		"message":  fmt.Sprintf("Session started on port %d", port),
+		"port":      res.Port,
+		"tunnelId":  res.TunnelID,
+		"reused":    res.Reused,
+		"autoClose": res.AutoClose,
+		"message":   fmt.Sprintf("Session started on port %d", res.Port),
 	})
 }
 
@@ -519,13 +526,15 @@ func (s *HTTPServer) handleContainerShell(w http.ResponseWriter, r *http.Request
 		// of the VM itself (via AppIP), not localhost of EVE-OS.
 	}
 
-	// Start SSH tunnel
-	// We reuse the existing StartTunnel logic
-	port, tunnelID, err := s.app.StartTunnel(req.NodeID, targetIP, targetPort, "ssh")
+	// Start (or reuse) the SSH tunnel. The frontend opens a built-in
+	// terminal window on it and asks for autoClose, so the tunnel closes
+	// with that window instead of holding an EdgeView slot.
+	res, err := s.app.StartTunnelOpts(req.NodeID, targetIP, targetPort, "ssh", req.AutoClose)
 	if err != nil {
 		s.sendError(w, err)
 		return
 	}
+	port, tunnelID := res.Port, res.TunnelID
 
 	// Generate the container exec command
 	var execCommand string
@@ -538,6 +547,8 @@ func (s *HTTPServer) handleContainerShell(w http.ResponseWriter, r *http.Request
 	s.sendSuccess(w, map[string]interface{}{
 		"port":        port,
 		"tunnelId":    tunnelID,
+		"reused":      res.Reused,
+		"autoClose":   res.AutoClose,
 		"execCommand": execCommand,
 	})
 }
@@ -757,6 +768,7 @@ func (s *HTTPServer) Start() {
 	router.HandleFunc("/api/app-info", s.handleGetAppInfo)
 	router.HandleFunc("/api/start-tunnel", s.handleStartTunnel)
 	router.NewRoute().Path("/api/tunnel/{id}").Methods("DELETE").HandlerFunc(s.handleCloseTunnel)
+	router.NewRoute().Path("/api/tunnel/{id}/auto-close").Methods("POST").HandlerFunc(s.handleSetTunnelAutoClose)
 	router.HandleFunc("/api/tunnels", s.handleListTunnels)
 	router.HandleFunc("/api/ssh/term", s.handleSSHTerminal)
 	router.HandleFunc("/api/connection-progress", s.handleGetConnectionProgress)
@@ -819,28 +831,55 @@ func (s *HTTPServer) Start() {
 	log.Fatal(http.Serve(listener, handler))
 }
 
-// handleStartTunnel starts a tunnel to a target IP and port on a node
+// handleStartTunnel starts a tunnel to a target IP and port on a node, or
+// reuses an active one to the same target (reused: true).
 func (s *HTTPServer) handleStartTunnel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NodeID     string `json:"nodeId"`
 		TargetIP   string `json:"targetIP"`
 		TargetPort int    `json:"targetPort"`
 		Protocol   string `json:"protocol"` // Optional: "vnc", "ssh", "tcp"
+		// AutoClose closes the tunnel once its (window) clients are gone.
+		// Absent means false for a new tunnel and leaves a reused one alone.
+		AutoClose *bool `json:"autoClose,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.sendError(w, err)
 		return
 	}
 
-	port, tunnelID, err := s.app.StartTunnel(req.NodeID, req.TargetIP, req.TargetPort, req.Protocol)
+	res, err := s.app.StartTunnelOpts(req.NodeID, req.TargetIP, req.TargetPort, req.Protocol, req.AutoClose)
 	if err != nil {
 		s.sendError(w, err)
 		return
 	}
 
+	s.sendSuccess(w, res)
+}
+
+// handleSetTunnelAutoClose switches a tunnel's auto-close on or off. The
+// VNC / terminal window's "Close Window (Leave Tunnel Open)" button turns it
+// off so the tunnel outlives the window.
+func (s *HTTPServer) handleSetTunnelAutoClose(w http.ResponseWriter, r *http.Request) {
+	tunnelID := mux.Vars(r)["id"]
+	var req struct {
+		AutoClose *bool `json:"autoClose"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.sendError(w, err)
+		return
+	}
+	if tunnelID == "" || req.AutoClose == nil {
+		s.sendError(w, fmt.Errorf("tunnel id and autoClose are required"))
+		return
+	}
+	if err := s.app.SetTunnelAutoClose(tunnelID, *req.AutoClose); err != nil {
+		s.sendError(w, err)
+		return
+	}
 	s.sendSuccess(w, map[string]interface{}{
-		"port":     port,
-		"tunnelId": tunnelID,
+		"tunnelId":  tunnelID,
+		"autoClose": *req.AutoClose,
 	})
 }
 
@@ -885,6 +924,15 @@ type TunnelInfo struct {
 	// to surface an activity-log message and (for built-in terminals) drive
 	// auto-recovery.
 	LastRecovery *session.RecoveryEvent `json:"LastRecovery,omitempty"`
+	// TargetPort is the port of TargetIP ("host:port").
+	TargetPort int `json:"TargetPort"`
+	// AutoClose tunnels close shortly after their window's clients are gone.
+	AutoClose bool `json:"AutoClose"`
+	// ActiveClients is the number of local clients attached right now.
+	ActiveClients int `json:"ActiveClients"`
+	// InstID is the EdgeView instance slot the tunnel holds (0 in
+	// single-instance mode).
+	InstID int `json:"InstID"`
 }
 
 func (s *HTTPServer) handleListTunnels(w http.ResponseWriter, r *http.Request) {
@@ -899,6 +947,7 @@ func (s *HTTPServer) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 	for _, t := range tunnels {
 		name, projectID := s.app.GetNodeMeta(t.NodeID)
 		sent, received, lastActivity := t.GetStats()
+		_, targetPort := t.TargetHostPort()
 		infos = append(infos, TunnelInfo{
 			ID:            t.ID,
 			NodeID:        t.NodeID,
@@ -916,6 +965,10 @@ func (s *HTTPServer) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 			BytesReceived: received,
 			LastActivity:  lastActivity,
 			LastRecovery:  t.GetLastRecovery(),
+			TargetPort:    targetPort,
+			AutoClose:     t.AutoClose(),
+			ActiveClients: t.ActiveClients(),
+			InstID:        t.InstID(),
 		})
 	}
 

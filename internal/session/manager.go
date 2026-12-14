@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,9 +49,10 @@ type Tunnel struct {
 	TargetPort int
 	LocalPort  int
 	Type       string // "SSH", "VNC", "TCP"
-	// Protocol is what the tunnel was started with ("vnc", "vnc-tcp", "tcp",
-	// ...). Type can't tell vnc (WebSocket, built-in viewer) from vnc-tcp
-	// (raw TCP, external viewer); empty for tunnels not started by StartTunnel.
+	// Protocol is the proxy protocol the tunnel was started with ("ssh",
+	// "vnc", "vnc-tcp", "tcp"). Type can't tell vnc (WebSocket, built-in
+	// viewer) from vnc-tcp (raw TCP, external viewer); reuse matches on it
+	// (see ReuseTunnel).
 	Protocol  string
 	CreatedAt time.Time
 	Cancel    context.CancelFunc
@@ -58,9 +60,24 @@ type Tunnel struct {
 	Error     string
 
 	// Shared WebSocket connection for all TCP clients (reference client architecture)
-	wsConn    *websocket.Conn
-	wsMu      sync.Mutex // Protects wsConn writes
-	clientIP  string     // Client endpoint IP from EdgeView
+	wsConn *websocket.Conn
+	wsMu   sync.Mutex // Protects wsConn writes (and wsClosed)
+	// wsClosed is set (under wsMu) once closeTunnelWS has shut the dispatcher
+	// websocket down, so the close frame is sent only once and a reconnect
+	// never installs a fresh websocket on a closed tunnel.
+	wsClosed bool
+	// instID is the EdgeView instance slot the tunnel's websocket holds (the
+	// one its probe won, then whichever slot a reconnect lands on).
+	instID atomic.Int32
+	// token is the EdgeView JWT the tunnel's slot was won under; set at
+	// creation and never changed. A tunnel from an older (re-minted) token
+	// never claims a slot of the current one (see slotHolders).
+	token string
+	// Lifecycle: attached local clients and the auto-close / idle-timeout
+	// schedule; see lifecycle.go. Lock order is tunnelMu → lifeMu.
+	lifeMu    sync.Mutex
+	life      tunnelLife
+	clientIP  string // Client endpoint IP from EdgeView
 	config    *zededa.SessionConfig
 	channels  map[uint16]chan []byte // ChanNum -> channel for incoming data
 	channelMu sync.RWMutex
@@ -109,20 +126,33 @@ type Manager struct {
 	// roundBackoffOverride replaces the default exponential backoff between
 	// StartProxyMulti rounds (nil = default 1<<round seconds).
 	roundBackoffOverride func(round int) time.Duration
+	// reconnectDelayOverride replaces attemptTunnelReconnect's base delay
+	// between attempts (0 = default 2s).
+	reconnectDelayOverride time.Duration
 	// hashForms remembers whether each token's device registered the full or
 	// truncated token hash with the dispatcher (see tokenhash.go).
 	hashForms hashFormCache
 	// probeClient sends dispatcher probes; nil uses defaultProbeClient.
 	probeClient *http.Client
+
+	// Tunnel lifecycle timings (see lifecycle.go). The overrides replace the
+	// auto-close grace / never-connected window when > 0 (tests); idleTimeout
+	// is the idle timeout in nanoseconds (0 = never), DefaultIdleTimeout
+	// unless a test changes it.
+	autoCloseGraceOverride atomic.Int64
+	neverConnectedOverride atomic.Int64
+	idleTimeout            atomic.Int64
 }
 
 func NewManager() *Manager {
-	return &Manager{
+	m := &Manager{
 		sessions:        make(map[string]*CachedSession),
 		tunnels:         make(map[string]*Tunnel),
 		collectJobs:     make(map[string]*CollectInfoJob),
 		composeDiagJobs: make(map[string]*ComposeDiagnosticsJob),
 	}
+	m.idleTimeout.Store(int64(DefaultIdleTimeout))
+	return m
 }
 
 // GetCachedSession retrieves a cached session if it exists and is valid
@@ -271,11 +301,88 @@ func (t *Tunnel) IsEncrypted() bool {
 	return t.config.Enc
 }
 
-// RegisterTunnel stores a new tunnel in the registry
+// InstID returns the EdgeView instance slot the tunnel's websocket holds.
+func (t *Tunnel) InstID() int {
+	return int(t.instID.Load())
+}
+
+// setInstID records the instance slot the tunnel's websocket won.
+func (t *Tunnel) setInstID(inst int) {
+	t.instID.Store(int32(inst))
+}
+
+// TargetHostPort splits the tunnel's "host:port" TargetIP (IPv6 hosts are
+// not bracketed); TargetPort, when set, overrides the parsed port.
+func (t *Tunnel) TargetHostPort() (string, int) {
+	host, port := t.TargetIP, 0
+	if i := strings.LastIndex(t.TargetIP, ":"); i >= 0 {
+		if p, err := strconv.Atoi(t.TargetIP[i+1:]); err == nil {
+			host, port = t.TargetIP[:i], p
+		}
+	}
+	if t.TargetPort > 0 {
+		port = t.TargetPort
+	}
+	return host, port
+}
+
+// closeTunnelWS sends a close frame on the tunnel's dispatcher websocket and
+// closes it, releasing the EdgeView instance slot it holds right away rather
+// than when the next inbound frame (or an LB idle timeout) unblocks the
+// reader. Safe to call more than once and from any goroutine: the first call
+// does the work. It takes wsMu, so a reconnect in progress finishes (it
+// watches the tunnel context, so it gives up promptly) before the close.
+func (m *Manager) closeTunnelWS(tunnel *Tunnel) {
+	tunnel.wsMu.Lock()
+	defer tunnel.wsMu.Unlock()
+	if tunnel.wsClosed {
+		return
+	}
+	tunnel.wsClosed = true
+	if tunnel.wsConn == nil {
+		return
+	}
+	var key string
+	var enc bool
+	if tunnel.config != nil {
+		key, enc = tunnel.config.Key, tunnel.config.Enc
+	}
+	fmt.Printf("TUNNEL[%s] Sending tcpDone and WebSocket close frame for graceful shutdown\n", tunnel.ID)
+	closeWithTCPDone(tunnel.wsConn, key, enc, "client closing tunnel")
+}
+
+// tcpDoneMessage ends the device's TCP proxy session. EVE's edgeview server
+// keeps its TCP server for a slot running until a client text message arrives
+// (or 30 min idle): the dispatcher never tells the device that its client
+// left. Without it the next client on that slot has its tcp/<target> command
+// swallowed tearing the stale server down, and waits out the setup timeout.
+// EVE's and zedcloud's own clients send it before leaving (tcpClientSendDone).
+const tcpDoneMessage = "+++tcpDone+++"
+
+// closeWithTCPDone gracefully ends a websocket whose tcp/<target> command the
+// device accepted: tcpDone for the device, then a close frame so the
+// dispatcher frees the slot at once, then the forceful close. The caller must
+// hold whatever serialises writes on conn.
+func closeWithTCPDone(conn *websocket.Conn, key string, enc bool, reason string) {
+	conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if key != "" {
+		_ = sendWrappedMessage(conn, []byte(tcpDoneMessage), key, websocket.TextMessage, enc)
+	}
+	closeMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason)
+	conn.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
+	// Give the dispatcher time to process the close frame before the
+	// forceful close.
+	time.Sleep(100 * time.Millisecond)
+	conn.Close()
+}
+
+// RegisterTunnel stores a new tunnel in the registry and starts its
+// lifecycle tracking (auto-close / idle timeout; see lifecycle.go).
 func (m *Manager) RegisterTunnel(tunnel *Tunnel) {
 	m.tunnelMu.Lock()
-	defer m.tunnelMu.Unlock()
 	m.tunnels[tunnel.ID] = tunnel
+	m.tunnelMu.Unlock()
+	m.armLifecycle(tunnel)
 }
 
 // FailTunnel marks an existing tunnel as failed and records the error message.
@@ -287,7 +394,8 @@ func (m *Manager) RegisterTunnel(tunnel *Tunnel) {
 func (m *Manager) FailTunnel(tunnelID string, err error) {
 	m.tunnelMu.Lock()
 	var cancel context.CancelFunc
-	if tunnel, exists := m.tunnels[tunnelID]; exists {
+	tunnel, exists := m.tunnels[tunnelID]
+	if exists {
 		tunnel.Status = "failed"
 		if err != nil {
 			tunnel.Error = err.Error()
@@ -301,8 +409,26 @@ func (m *Manager) FailTunnel(tunnelID string, err error) {
 	if cancel != nil {
 		cancel()
 	}
+	// A failed tunnel stays listed for the UI but no longer holds a slot:
+	// stop its auto-close / idle-timeout timer.
+	if exists {
+		m.disarmLifecycle(tunnel)
+	}
 
 	m.clearCachedPortForTunnel(tunnelID)
+}
+
+// closeUnlessFailed removes a tunnel whose accept loop ended, except a
+// failed one: FailTunnel leaves those listed (Status "failed") so the UI can
+// report the failure.
+func (m *Manager) closeUnlessFailed(tunnelID string) {
+	m.tunnelMu.RLock()
+	t, ok := m.tunnels[tunnelID]
+	failed := ok && t.Status == "failed"
+	m.tunnelMu.RUnlock()
+	if ok && !failed {
+		m.CloseTunnel(tunnelID)
+	}
 }
 
 // GetTunnel retrieves a tunnel by ID
@@ -333,6 +459,7 @@ func (m *Manager) CloseTunnel(tunnelID string) error {
 	delete(m.tunnels, tunnelID)
 	m.tunnelMu.Unlock()
 
+	m.disarmLifecycle(tunnel)
 	m.clearCachedPortForTunnel(tunnelID)
 	fmt.Printf("DEBUG: Closed tunnel %s (localhost:%d)\n", tunnelID, localPort)
 	return nil
@@ -434,6 +561,29 @@ type cmdOpt struct {
 	Logtype      string `json:"logtype"`
 }
 
+// rotateInst returns the instance slot offset steps after inst. In
+// multi-instance mode the device registers slots 1..maxInst (never 0), so
+// rotation wraps within that range; plain "% maxInst" would visit slot 0,
+// which never answers, and skip slot maxInst. Single-instance mode has only
+// slot 0.
+func rotateInst(inst, offset, maxInst int) int {
+	if maxInst <= 1 {
+		return 0
+	}
+	return ((inst-1+offset)%maxInst+maxInst)%maxInst + 1
+}
+
+// nextSlot returns the instance slot after inst in ids (see slotIDs),
+// wrapping around; used to move a reconnect off a busy slot.
+func nextSlot(ids []int, inst int) int {
+	for i, id := range ids {
+		if id == inst {
+			return ids[(i+1)%len(ids)]
+		}
+	}
+	return ids[0]
+}
+
 // initialInstIDFor picks the InstID to start probing with based on MaxInst.
 // MaxInst==1 forces InstID 0; MaxInst>1 starts at 1 (matches reference client);
 // otherwise defaults to 0.
@@ -525,7 +675,9 @@ func (m *Manager) tryProxyAttempt(ctx context.Context, config *zededa.SessionCon
 // finalizeTunnel takes a successfully-established wsConn and wires up the
 // tunnel: registration, keepalive, accept loop, and (for in-app VNC) the
 // WebSocket-upgrade HTTP server. It owns `listener` from this point on.
-func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, config *zededa.SessionConfig, nodeID, target, protocol, clientIP string) (int, string, error) {
+// instID is the instance slot wsConn won; it is recorded on the tunnel so a
+// reconnect redials that slot rather than the shared config's InstID.
+func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, config *zededa.SessionConfig, nodeID, target, protocol, clientIP string, instID int) (int, string, error) {
 	localPort := listener.Addr().(*net.TCPAddr).Port
 
 	tunnelID := fmt.Sprintf("tunnel-%d", time.Now().UnixNano())
@@ -548,6 +700,16 @@ func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, 
 		channels:  make(map[uint16]chan []byte),
 		nextChan:  0,
 	}
+	if config != nil {
+		tunnel.token = config.Token
+	}
+	// vnc-tcp routes through the TCP accept loop but needs the VNC init
+	// packet. Set before registering: ReuseTunnel reads it.
+	if protocol == "vnc-tcp" {
+		tunnel.Type = "VNC"
+	}
+	tunnel.setInstID(instID)
+	infof(tunnelID, "tunnel to %s holds EdgeView instance slot %d", target, instID)
 
 	m.RegisterTunnel(tunnel)
 
@@ -589,10 +751,6 @@ func (m *Manager) finalizeTunnel(listener net.Listener, wsConn *websocket.Conn, 
 			server.Close()
 		}()
 	} else {
-		// vnc-tcp routes through the TCP accept loop but needs the VNC init packet.
-		if protocol == "vnc-tcp" {
-			tunnel.Type = "VNC"
-		}
 		go m.tunnelAcceptLoop(tunnelCtx, listener, tunnel)
 	}
 
@@ -688,7 +846,7 @@ func (m *Manager) StartProxy(ctx context.Context, config *zededa.SessionConfig, 
 		if config.MaxInst > 1 {
 			foundAlternative := false
 			for i := 1; i < config.MaxInst; i++ {
-				nextInstID := (currentInstID + i) % config.MaxInst
+				nextInstID := rotateInst(currentInstID, i, config.MaxInst)
 				if !triedInstances[nextInstID] {
 					currentInstID = nextInstID
 					foundAlternative = true
@@ -729,7 +887,7 @@ func (m *Manager) StartProxy(ctx context.Context, config *zededa.SessionConfig, 
 		return 0, "", fmt.Errorf("failed to establish tunnel after %d attempts: %w", maxRetries, lastErr)
 	}
 
-	return m.finalizeTunnel(listener, wsConn, config, nodeID, target, protocol, clientIP)
+	return m.finalizeTunnel(listener, wsConn, config, nodeID, target, protocol, clientIP, currentInstID)
 }
 
 // StartProxyMulti is the multi-IP variant of StartProxy. It probes every
@@ -798,14 +956,14 @@ func (m *Manager) StartProxyMulti(ctx context.Context, config *zededa.SessionCon
 			}
 			batch := candidateIPs[batchStart:batchEnd]
 
-			wsConn, clientIP, winningTarget, batchErr, fatalErr := m.raceBatch(ctx, config, batch, targetPort, initialInstID, round, reportProgress)
+			wsConn, clientIP, winningTarget, winningInst, batchErr, fatalErr := m.raceBatch(ctx, config, batch, targetPort, initialInstID, round, reportProgress)
 			if fatalErr != nil {
 				listener.Close()
 				return 0, "", fatalErr
 			}
 			if wsConn != nil {
 				infof(fmt.Sprintf("round=%d", round), "WINNER %s after %v (total %v)", winningTarget, time.Since(roundStart), time.Since(startedAt))
-				return m.finalizeTunnel(listener, wsConn, config, nodeID, winningTarget, protocol, clientIP)
+				return m.finalizeTunnel(listener, wsConn, config, nodeID, winningTarget, protocol, clientIP, winningInst)
 			}
 			if batchErr == ErrNoDeviceOnline {
 				seenNoDeviceOnline = true
@@ -843,14 +1001,15 @@ func (m *Manager) StartProxyMulti(ctx context.Context, config *zededa.SessionCon
 // raceBatch runs tryProxyAttempt concurrently for each IP in `batch`, each
 // using a distinct InstID. The first non-error result wins; losing
 // goroutines are drained and their wsConns closed in the background.
-// Returns (wsConn, clientIP, winningTarget, lastErr, fatalErr).
+// Returns (wsConn, clientIP, winningTarget, winningInstID, lastErr, fatalErr).
 // fatalErr is set when a probe failed with an isFatalTunnelErr error —
 // caller should abort all further retries.
-func (m *Manager) raceBatch(ctx context.Context, config *zededa.SessionConfig, batch []string, targetPort, initialInstID, round int, reportProgress func(string)) (*websocket.Conn, string, string, error, error) {
+func (m *Manager) raceBatch(ctx context.Context, config *zededa.SessionConfig, batch []string, targetPort, initialInstID, round int, reportProgress func(string)) (*websocket.Conn, string, string, int, error, error) {
 	type result struct {
 		wsConn   *websocket.Conn
 		clientIP string
 		target   string
+		instID   int
 		err      error
 	}
 
@@ -870,11 +1029,11 @@ func (m *Manager) raceBatch(ctx context.Context, config *zededa.SessionConfig, b
 		target := fmt.Sprintf("%s:%d", ip, targetPort)
 		instID := initialInstID
 		if config.MaxInst > 1 {
-			instID = (initialInstID + slot) % config.MaxInst
+			instID = rotateInst(initialInstID, slot, config.MaxInst)
 		}
 		go func(target string, instID int) {
 			ws, ip, err := m.callTryAttempt(batchCtx, config, target, instID)
-			results <- result{wsConn: ws, clientIP: ip, target: target, err: err}
+			results <- result{wsConn: ws, clientIP: ip, target: target, instID: instID, err: err}
 		}(target, instID)
 	}
 
@@ -896,13 +1055,15 @@ func (m *Manager) raceBatch(ctx context.Context, config *zededa.SessionConfig, b
 					for j := 0; j < remaining; j++ {
 						sr := <-results
 						if sr.err == nil && sr.wsConn != nil {
-							sr.wsConn.Close()
+							// The device set this probe's TCP server up: end it,
+							// or that slot's next client loses its first command.
+							closeWithTCPDone(sr.wsConn, config.Key, config.Enc, "probe lost the race")
 						}
 					}
 				}()
 			}
 			infof(fmt.Sprintf("round=%d", round), "batch winner: %s", r.target)
-			return r.wsConn, r.clientIP, r.target, nil, nil
+			return r.wsConn, r.clientIP, r.target, r.instID, nil, nil
 		}
 		if isFatalTunnelErr(r.err) {
 			fatalErr = r.err
@@ -911,7 +1072,7 @@ func (m *Manager) raceBatch(ctx context.Context, config *zededa.SessionConfig, b
 		lastErr = r.err
 	}
 	cancel()
-	return nil, "", "", lastErr, fatalErr
+	return nil, "", "", 0, lastErr, fatalErr
 }
 
 // postDoneTimeout bounds how long we wait for +++tcpSetupOK+++ after seeing
@@ -1245,7 +1406,7 @@ func (m *Manager) ExecuteCommand(nodeID string, command string) (string, error) 
 			wsConn.Close()
 			// fmt.Printf("DEBUG: InstID %d busy. Rotating...\n", currentInstID)
 			if config.MaxInst > 1 {
-				currentInstID = (currentInstID + 1) % config.MaxInst
+				currentInstID = rotateInst(currentInstID, 1, config.MaxInst)
 
 				// Update the cached session so the next command starts from the new instance ID
 				m.mu.Lock()
@@ -1311,7 +1472,7 @@ func (m *Manager) ExecuteCommand(nodeID string, command string) (string, error) 
 		if commandErr == ErrBusyInstance {
 			// fmt.Printf("DEBUG: InstID %d busy during execution. Rotating...\n", currentInstID)
 			if config.MaxInst > 1 {
-				currentInstID = (currentInstID + 1) % config.MaxInst
+				currentInstID = rotateInst(currentInstID, 1, config.MaxInst)
 			}
 			lastErr = ErrBusyInstance
 			continue
@@ -1435,11 +1596,13 @@ func (m *Manager) QueryDevice(ctx context.Context, config *zededa.SessionConfig,
 					// fmt.Printf("DEBUG: Instance %d is busy. Retrying...\n", config.InstID)
 					wsConn.Close()
 
-					// Increment InstID, respecting MaxInst limit
-					config.InstID++
-					if config.InstID >= config.MaxInst {
+					// Increment InstID, respecting MaxInst limit.
+					// Multi-instance slots are 1..MaxInst; single-instance
+					// mode has only slot 0, so there is nothing to rotate to.
+					if config.MaxInst <= 1 || config.InstID >= config.MaxInst {
 						return "", fmt.Errorf("all instances busy (tried up to %d of %d max)", config.InstID, config.MaxInst)
 					}
+					config.InstID++
 					// fmt.Printf("DEBUG: Retrying with InstID=%d (MaxInst=%d)\n", config.InstID, config.MaxInst)
 					continue // RETRY LOOP
 				}
@@ -1661,8 +1824,10 @@ func unwrapMessage(data []byte, key string, encrypt bool) ([]byte, error) {
 
 // connectToEdgeView establishes a WebSocket connection to EdgeView.
 // `label` tags debug log lines so messages from parallel probes can be
-// correlated to their target/instID. ctx bounds the token-hash probe, so a
-// round deadline or a user Cancel isn't held up by a slow dispatcher.
+// correlated to their target/instID. ctx bounds the token-hash probe, the
+// dial and the wait for the dispatcher's first message, so a round deadline,
+// a user Cancel or a tunnel close isn't held up by a slow dispatcher; once
+// this returns, ctx no longer affects the connection.
 func (m *Manager) connectToEdgeView(ctx context.Context, config *zededa.SessionConfig, label string) (*websocket.Conn, string, error) {
 	// 1. Compute Token Hash
 	tokenHash := m.sessionTokenHash(ctx, config, config.InstID)
@@ -1699,7 +1864,7 @@ func (m *Manager) connectToEdgeView(ctx context.Context, config *zededa.SessionC
 		HandshakeTimeout: 45 * time.Second,
 	}
 
-	wsConn, resp, err := dialer.Dial(config.URL, headers)
+	wsConn, resp, err := dialer.DialContext(ctx, config.URL, headers)
 	if err != nil {
 		if resp != nil {
 			return nil, "", fmt.Errorf("failed to connect to websocket (status %d): %w", resp.StatusCode, err)
@@ -1707,8 +1872,14 @@ func (m *Manager) connectToEdgeView(ctx context.Context, config *zededa.SessionC
 		return nil, "", fmt.Errorf("failed to connect to websocket: %w", err)
 	}
 
-	// 4. Read Initial IP Message
+	// 4. Read Initial IP Message. The read has no deadline, so closing the
+	// connection is how a cancelled ctx unblocks it.
+	stopCloseOnCancel := context.AfterFunc(ctx, func() { wsConn.Close() })
 	_, msg, err := wsConn.ReadMessage()
+	if !stopCloseOnCancel() {
+		wsConn.Close()
+		return nil, "", fmt.Errorf("connect cancelled: %w", ctx.Err())
+	}
 	if err != nil {
 		wsConn.Close()
 		return nil, "", fmt.Errorf("failed to read initial message: %w", err)
@@ -1761,15 +1932,35 @@ func (m *Manager) connectToEdgeView(ctx context.Context, config *zededa.SessionC
 //
 // We hold wsMu for the entire reconnect cycle so TCP→WS senders block on
 // the mutex instead of seeing wsConn=nil and silently dropping packets.
-func (m *Manager) attemptTunnelReconnect(tunnel *Tunnel) bool {
+//
+// ctx is the tunnel's context: the delay, the dial and the tcpSetupOK wait
+// all watch it, so closing the tunnel mid-reconnect releases wsMu promptly,
+// and a websocket dialled just before the close is closed rather than
+// installed (it would otherwise hold an instance slot for nothing).
+//
+// The reconnect dials the instance slot the tunnel held (not whatever InstID
+// the shared session config carries, which other operations rotate), moving
+// to the next slot when that one is busy, and records the slot it ends up on.
+func (m *Manager) attemptTunnelReconnect(ctx context.Context, tunnel *Tunnel) bool {
 	const maxReconnectAttempts = 3
-	const reconnectDelay = 2 * time.Second
+	reconnectDelay := 2 * time.Second
+	if m.reconnectDelayOverride > 0 {
+		reconnectDelay = m.reconnectDelayOverride
+	}
 
 	tunnel.wsMu.Lock()
 	defer tunnel.wsMu.Unlock()
 
+	cfg := *tunnel.config
+	ids := slotIDs(&cfg)
+	inst := tunnel.InstID()
+
 	for attempt := 1; attempt <= maxReconnectAttempts; attempt++ {
-		fmt.Printf("TUNNEL[%s] Reconnect attempt %d/%d\n", tunnel.ID, attempt, maxReconnectAttempts)
+		if ctx.Err() != nil || tunnel.wsClosed {
+			fmt.Printf("TUNNEL[%s] Reconnect abandoned: tunnel closed\n", tunnel.ID)
+			return false
+		}
+		fmt.Printf("TUNNEL[%s] Reconnect attempt %d/%d (instance slot %d)\n", tunnel.ID, attempt, maxReconnectAttempts, inst)
 
 		// Close old connection (mutex already held).
 		if tunnel.wsConn != nil {
@@ -1778,13 +1969,24 @@ func (m *Manager) attemptTunnelReconnect(tunnel *Tunnel) bool {
 		}
 
 		// Wait before reconnecting
-		time.Sleep(reconnectDelay * time.Duration(attempt))
+		delay := time.NewTimer(reconnectDelay * time.Duration(attempt))
+		select {
+		case <-delay.C:
+		case <-ctx.Done():
+			delay.Stop()
+			fmt.Printf("TUNNEL[%s] Reconnect abandoned: tunnel closed\n", tunnel.ID)
+			return false
+		}
 
 		// Try to establish new connection
-		reconnectLabel := fmt.Sprintf("%s/reconnect-attempt%d", tunnel.ID, attempt)
-		wsConn, clientIP, err := m.connectToEdgeView(context.Background(), tunnel.config, reconnectLabel)
+		reconnectLabel := fmt.Sprintf("%s/reconnect-attempt%d/i%d", tunnel.ID, attempt, inst)
+		cfg.InstID = inst
+		wsConn, clientIP, err := m.connectToEdgeView(ctx, &cfg, reconnectLabel)
 		if err != nil {
 			fmt.Printf("TUNNEL[%s] Reconnect failed: %v\n", tunnel.ID, err)
+			if errors.Is(err, ErrBusyInstance) && len(ids) > 1 {
+				inst = nextSlot(ids, inst)
+			}
 			continue
 		}
 
@@ -1797,23 +1999,38 @@ func (m *Manager) attemptTunnelReconnect(tunnel *Tunnel) bool {
 		}
 		queryBytes, _ := json.Marshal(query)
 
-		if err := sendWrappedMessage(wsConn, queryBytes, tunnel.config.Key, websocket.TextMessage, tunnel.config.Enc); err != nil {
+		if err := sendWrappedMessage(wsConn, queryBytes, cfg.Key, websocket.TextMessage, cfg.Enc); err != nil {
 			fmt.Printf("TUNNEL[%s] Reconnect: failed to send tcp command: %v\n", tunnel.ID, err)
 			wsConn.Close()
 			continue
 		}
 
-		// Wait for tcpSetupOK (reconnect path uses background ctx — there is
-		// no parallel race here, so per-probe 30s timeout is the only bound).
-		if err := m.waitForTcpSetupOK(context.Background(), wsConn, tunnel.config.Key, 30*time.Second, tunnel.config.Enc, reconnectLabel); err != nil {
+		// Wait for tcpSetupOK (no parallel race here, so the per-probe 30s
+		// timeout and the tunnel context are the only bounds).
+		if err := m.waitForTcpSetupOK(ctx, wsConn, cfg.Key, 30*time.Second, cfg.Enc, reconnectLabel); err != nil {
 			fmt.Printf("TUNNEL[%s] Reconnect: tcpSetupOK failed: %v\n", tunnel.ID, err)
 			wsConn.Close()
+			if errors.Is(err, ErrBusyInstance) && len(ids) > 1 {
+				inst = nextSlot(ids, inst)
+			}
 			continue
+		}
+
+		// The tunnel may have been closed while we were dialling; don't
+		// leave the fresh websocket holding an instance slot.
+		if ctx.Err() != nil {
+			closeWithTCPDone(wsConn, tunnel.config.Key, tunnel.config.Enc, "tunnel closed during reconnect")
+			fmt.Printf("TUNNEL[%s] Reconnect abandoned: tunnel closed\n", tunnel.ID)
+			return false
 		}
 
 		// Success! Install new connection (mutex still held).
 		tunnel.wsConn = wsConn
 		tunnel.clientIP = clientIP
+		if prev := tunnel.InstID(); prev != inst {
+			infof(tunnel.ID, "reconnected on EdgeView instance slot %d (was %d)", inst, prev)
+		}
+		tunnel.setInstID(inst)
 
 		fmt.Printf("TUNNEL[%s] Reconnect successful!\n", tunnel.ID)
 		return true
@@ -1909,20 +2126,26 @@ func (m *Manager) tunnelKeepAlive(ctx context.Context, tunnel *Tunnel) {
 
 // tunnelWSReader reads from the shared WebSocket and dispatches data to
 // the appropriate TCP client channel based on ChanNum.
+//
+// The reader spends its life blocked in ReadMessage, which doesn't watch ctx,
+// so a watcher goroutine closes the dispatcher websocket as soon as ctx is
+// cancelled (CloseTunnel / FailTunnel). Without it the websocket — and the
+// EdgeView instance slot it holds — stayed open until the next inbound frame
+// unblocked the read, which on an idle tunnel (keepalive already stopped)
+// could take until the dispatcher or an LB idle-timed it out.
 func (m *Manager) tunnelWSReader(ctx context.Context, tunnel *Tunnel) {
-	defer func() {
-		tunnel.wsMu.Lock()
-		if tunnel.wsConn != nil {
-			// Send graceful close message using WebSocket Close frame
-			// This ensures EdgeView dispatcher knows we're disconnecting intentionally
-			fmt.Printf("TUNNEL[%s] Sending WebSocket close frame for graceful shutdown\n", tunnel.ID)
-			closeMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "client closing tunnel")
-			tunnel.wsConn.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
-			// Give device time to process close frame before forceful close
-			time.Sleep(100 * time.Millisecond)
-			tunnel.wsConn.Close()
+	readerDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			m.closeTunnelWS(tunnel)
+		case <-readerDone:
 		}
-		tunnel.wsMu.Unlock()
+	}()
+
+	defer func() {
+		close(readerDone)
+		m.closeTunnelWS(tunnel)
 
 		// Close all client channels
 		tunnel.channelMu.Lock()
@@ -1946,12 +2169,16 @@ func (m *Manager) tunnelWSReader(ctx context.Context, tunnel *Tunnel) {
 					// Attempt reconnect for abnormal closures (1006) or unexpected EOFs
 					// This handles network blips or cloud load balancer timeouts.
 					fmt.Printf("TUNNEL[%s] Attempting reconnection after WS error...\n", tunnel.ID)
-					if m.attemptTunnelReconnect(tunnel) {
+					if m.attemptTunnelReconnect(ctx, tunnel) {
 						fmt.Printf("TUNNEL[%s] Reconnection successful, resuming reader loop\n", tunnel.ID)
 						continue
 					}
 
-					m.FailTunnel(tunnel.ID, err)
+					// A reconnect abandoned because the tunnel was closed
+					// is not a failure.
+					if ctx.Err() == nil {
+						m.FailTunnel(tunnel.ID, err)
+					}
 				}
 				return
 			}
@@ -1964,14 +2191,15 @@ func (m *Manager) tunnelWSReader(ctx context.Context, tunnel *Tunnel) {
 					fmt.Printf("TUNNEL[%s] Device offline, attempting reconnection...\n", tunnel.ID)
 
 					// Try to reconnect
-					if m.attemptTunnelReconnect(tunnel) {
+					if m.attemptTunnelReconnect(ctx, tunnel) {
 						fmt.Printf("TUNNEL[%s] Reconnection successful, resuming\n", tunnel.ID)
 						continue
-					} else {
+					}
+					if ctx.Err() == nil {
 						fmt.Printf("TUNNEL[%s] Reconnection failed, closing tunnel\n", tunnel.ID)
 						m.FailTunnel(tunnel.ID, ErrNoDeviceOnline)
-						return
 					}
+					return
 				}
 				continue
 			}
@@ -2058,7 +2286,15 @@ func (m *Manager) tunnelWSReader(ctx context.Context, tunnel *Tunnel) {
 // tunnelAcceptLoop accepts TCP connections and multiplexes them over the shared WebSocket
 func (m *Manager) tunnelAcceptLoop(ctx context.Context, listener net.Listener, tunnel *Tunnel) {
 	defer listener.Close()
-	defer m.CloseTunnel(tunnel.ID)
+	defer m.closeUnlessFailed(tunnel.ID)
+
+	// Accept blocks until a client connects, so without this a closed tunnel
+	// kept its local port bound (and this goroutine alive) until the next
+	// connection attempt.
+	go func() {
+		<-ctx.Done()
+		listener.Close()
+	}()
 
 	for {
 		select {
@@ -2093,7 +2329,9 @@ func (m *Manager) tunnelAcceptLoop(ctx context.Context, listener net.Listener, t
 			fmt.Printf("[%s] TUNNEL[%s] ChanNum=%d: registered (total active=%d, peer=%s)\n",
 				time.Now().Format("15:04:05.000"), tunnel.ID, chanNum, channelTotal, conn.RemoteAddr())
 
-			// Handle this TCP client
+			// Handle this TCP client. Count it in before the handler starts;
+			// handleSharedTunnelConnection counts it out.
+			tunnel.clientAttached()
 			go m.handleSharedTunnelConnection(ctx, conn, tunnel, chanNum, dataChan)
 		}
 	}
@@ -2166,6 +2404,7 @@ func (m *Manager) handleSharedTunnelConnection(ctx context.Context, conn net.Con
 		}
 	}
 
+	defer tunnel.clientDetached() // counted in by the accept path
 	defer func() {
 		conn.Close()
 		tunnel.channelMu.Lock()
@@ -2397,6 +2636,8 @@ func (m *Manager) handleWSClient(ctx context.Context, wsConn *websocket.Conn, tu
 	tunnel.channelMu.Unlock()
 
 	// Handle this client using the shared logic
-	// Note: handleSharedTunnelConnection closes the connection when done
+	// Note: handleSharedTunnelConnection closes the connection (and counts
+	// the client out) when done.
+	tunnel.clientAttached()
 	go m.handleSharedTunnelConnection(ctx, conn, tunnel, chanNum, dataChan)
 }
