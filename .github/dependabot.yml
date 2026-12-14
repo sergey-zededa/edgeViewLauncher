@@ -37,6 +37,25 @@ updates:
       - "frontend"
     open-pull-requests-limit: 5
 
+  # Cargo (Tauri shell). Group the Tauri crates: tauri, tao, wry and the
+  # plugins move together, and the npm @tauri-apps packages should stay on
+  # the same major.minor as the tauri crate.
+  - package-ecosystem: "cargo"
+    directory: "/src-tauri"
+    schedule:
+      interval: "weekly"
+    groups:
+      tauri:
+        patterns:
+          - "tauri*"
+          - "tao"
+          - "wry"
+    commit-message:
+      prefix: "deps(cargo)"
+    labels:
+      - "dependencies"
+    open-pull-requests-limit: 5
+
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"
