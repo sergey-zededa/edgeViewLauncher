@@ -16,6 +16,12 @@ pub fn client() -> reqwest::Client {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             // Err only means another thread installed one first; either way
             // a provider is in place.
+            //
+            // rustls 0.23.48 deprecated the ring provider (no post-quantum key
+            // exchange) in favour of aws-lc-rs. Keep ring: our own requests are
+            // plain HTTP, the updater installs this same provider itself, and
+            // aws-lc-rs would add a C library to every build.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
     });
