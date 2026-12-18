@@ -2106,3 +2106,66 @@ body {
     }
 }
 
+
+/* SSH setup popover (components/SshSetupPrompt.jsx) */
+.ssh-setup-prompt {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    width: 280px;
+    padding: 12px 14px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    z-index: 1000;
+    text-align: left;
+    white-space: normal;
+}
+.ssh-setup-prompt-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-warning);
+}
+.ssh-setup-prompt-body {
+    margin: 6px 0 10px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+}
+.ssh-setup-prompt-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+.ssh-setup-prompt-actions button {
+    padding: 4px 12px;
+    font-size: 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    border: 1px solid var(--border-color);
+    background: transparent;
+    color: var(--text-primary);
+}
+.ssh-setup-prompt-actions .ssh-setup-prompt-confirm {
+    background: var(--color-accent);
+    border-color: var(--color-accent);
+    color: var(--text-inverse);
+    font-weight: 500;
+}
+.ssh-setup-prompt-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* A terminal button that looks unavailable but still opens the SSH setup
+   popover (a disabled button swallows the click). */
+.connect-btn.needs-setup {
+    opacity: 0.6;
+    cursor: pointer;
+}
+.ssh-applying {
+    margin-left: 4px;
+    font-size: 10px;
+    color: var(--color-warning);
+}

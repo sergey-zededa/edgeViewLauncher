@@ -1243,7 +1243,7 @@ describe('Search with local cache filtering', () => {
     fireEvent.click(screen.getByText('Enable Console'));
     await waitFor(() => expect(electronAPI.SetConsoleEnabled).toHaveBeenCalledWith('n1', true));
 
-    fireEvent.click(screen.getByText('Enable SSH'));
+    fireEvent.click(screen.getByText('SSH Off'));
     await waitFor(() => expect(electronAPI.SetupSSH).toHaveBeenCalledWith('n1'));
 
     fireEvent.click(screen.getByText('Enable Ext. Policy'));
@@ -2075,12 +2075,82 @@ describe('EdgeView session controls', () => {
 
     await screen.findByText('EdgeView Session');
 
-    const enableSshChip = screen.getByTitle('SSH Disabled - Click to Enable');
+    const enableSshChip = screen.getByTitle('SSH Off - Click to Enable');
     fireEvent.click(enableSshChip);
 
     await waitFor(() => {
       expect(electronAPI.SetupSSH).toHaveBeenCalledWith('node-1');
     });
+  });
+
+  // The terminal button is the dead end the SSH chip's fix used to be far from:
+  // with SSH not usable by this launcher it opens a popover that runs the same
+  // SetupSSH instead of being a dead, disabled button.
+  describe.each([
+    ['disabled', 'SSH Off', "SSH isn't enabled on this device", 'Enable SSH'],
+    ['mismatch', 'Key Not Installed', "This launcher's key isn't on the device", 'Add key'],
+  ])('terminal button when SSH status is %s', (status, chipLabel, promptTitle, actionLabel) => {
+    const openNode = async () => {
+      const node = { id: 'node-1', name: 'SSH-Prompt', status: 'online', project: 'proj-1' };
+      electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node]));
+      electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([]));
+      electronAPI.GetSSHStatus.mockResolvedValue({ status, expiry: String(Math.floor(Date.now() / 1000) + 3600) });
+      electronAPI.GetSessionStatus.mockResolvedValue({ active: true, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+      render(<App />);
+      fireEvent.click(await screen.findByText('SSH-Prompt'));
+      await screen.findByText('EdgeView Session');
+    };
+
+    it('labels the chip by state', async () => {
+      await openNode();
+      expect(screen.getByText(chipLabel)).toBeInTheDocument();
+      expect(screen.queryByText('SSH Key Mismatch')).not.toBeInTheDocument();
+    });
+
+    it('opens a setup popover that runs SetupSSH on confirm', async () => {
+      await openNode();
+      const btn = screen.getByText('EVE-OS SSH Terminal').closest('button');
+      expect(btn).not.toBeDisabled();
+      fireEvent.click(btn);
+      expect(await screen.findByRole('dialog', { name: promptTitle })).toBeInTheDocument();
+      expect(electronAPI.SetupSSH).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: actionLabel }));
+      await waitFor(() => expect(electronAPI.SetupSSH).toHaveBeenCalledWith('node-1'));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    it('shows "Applying…" on the terminal button after the key is pushed', async () => {
+      await openNode();
+      fireEvent.click(screen.getByText('EVE-OS SSH Terminal').closest('button'));
+      // The cloud reports the key as installed right after the push; the device still has to apply it.
+      electronAPI.GetSSHStatus.mockResolvedValue({ status: 'enabled', expiry: String(Math.floor(Date.now() / 1000) + 3600) });
+      fireEvent.click(await screen.findByRole('button', { name: actionLabel }));
+      await waitFor(() => expect(electronAPI.SetupSSH).toHaveBeenCalled());
+      expect(await screen.findByText('Applying…')).toBeInTheDocument();
+    });
+
+    it('closes the popover on Cancel without changing the device', async () => {
+      await openNode();
+      fireEvent.click(screen.getByText('EVE-OS SSH Terminal').closest('button'));
+      await screen.findByRole('dialog');
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(electronAPI.SetupSSH).not.toHaveBeenCalled();
+    });
+  });
+
+  it('keeps the terminal button disabled (no setup popover) while the device is offline', async () => {
+    const node = { id: 'node-1', name: 'SSH-Off', status: 'offline', project: 'proj-1' };
+    electronAPI.GetDeviceCache.mockResolvedValue(makeCache([node]));
+    electronAPI.GetDeviceServices.mockResolvedValue(JSON.stringify([]));
+    electronAPI.GetSSHStatus.mockResolvedValue({ status: 'disabled' });
+    electronAPI.GetSessionStatus.mockResolvedValue({ active: false });
+    render(<App />);
+    fireEvent.click(await screen.findByText('SSH-Off'));
+    await screen.findByText('EdgeView Session');
+    const btn = screen.getByText('EVE-OS SSH Terminal').closest('button');
+    expect(btn).toBeDisabled();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('refresh shows the session inactive once EdgeView is stopped on the controller', async () => {
@@ -2892,7 +2962,7 @@ describe('Device info section', () => {
   // The EdgeView Session and Device sections, found by their title text / content.
   const edgeViewSection = () => screen.getByText('EdgeView Session').closest('.ssh-status-section');
   const deviceSection = () => screen.getByTestId('device-config').closest('.ssh-status-section');
-  const CONFIG_CHIPS = ['Enable SSH', 'Enable VGA', 'Enable USB', 'Enable Console'];
+  const CONFIG_CHIPS = ['SSH Off', 'Enable VGA', 'Enable USB', 'Enable Console'];
 
   it('puts the Device section below the EdgeView Session section', async () => {
     await openDevice();
