@@ -2185,8 +2185,8 @@ function App() {
     err?.code === 'EXT_POLICY_DENIED' ||
     (err?.message || String(err ?? '')).includes('External Connection Policy is disabled');
 
-  // The device runs EVE 16.6+ with "Encrypt Session" on, so no EdgeView client
-  // can connect (lf-edge/eve#5573). The backend tags this "E2E_UNSUPPORTED".
+  // The device runs EVE 17+ with "Encrypt Session" on, so no EdgeView client
+  // can connect (EVE never shares the key). The backend tags this "E2E_UNSUPPORTED".
   const isE2eUnsupported = (err) => err?.code === 'E2E_UNSUPPORTED';
   const showE2eUnsupportedToast = (err) => {
     setGlobalStatus({
@@ -5091,8 +5091,8 @@ Do you want to try connecting anyway?`)) {
                           )}
                           <div className="status-item">
                             <Tooltip text={isE2eActive
-                              ? "End-to-end encrypted\nOnly this launcher and the device can read the traffic, not the EdgeView dispatcher.\n\nSupported on EVE before 16.6, incl. the 14.5 and 16.0 LTS lines."
-                              : "TLS only\nEncrypted to the EdgeView dispatcher and signed, but the dispatcher can read the traffic.\n\nEnd-to-end is the project policy's \"Encrypt Session\" option. On EVE 16.6+ it currently blocks EdgeView clients (lf-edge/eve#5573)."}
+                              ? "End-to-end encrypted\nOnly this launcher and the device can read the traffic, not the EdgeView dispatcher."
+                              : "TLS only\nEncrypted to the EdgeView dispatcher, which can read the traffic."}
                                     helpUrl="https://lf-edge.atlassian.net/wiki/spaces/EVE/pages/14584760/Edge-View+Architecture#Data-Path" simple>
                               <div className="status-label" style={{ cursor: 'help' }}>ENCRYPTION</div>
                             </Tooltip>
