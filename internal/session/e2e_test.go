@@ -14,18 +14,18 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// EVE 16.6+ answers a pre-16.6 encrypted message with this plain-text notice
+// EVE 17+ answers a pre-17 encrypted message with this plain-text notice
 // (lf-edge/eve pkg/edgeview/src/crypto.go decryptEvMsg).
-const eve166UpgradeNotice = "Edgeview encrypted message missing or invalid IV. Need Edgeview Client version 0.8.8 or higher\n"
+const eve17UpgradeNotice = "Edgeview encrypted message missing or invalid IV. Need Edgeview Client version 0.8.8 or higher\n"
 
 func TestUnwrapMessageRecognisesEVE166UpgradeNotice(t *testing.T) {
-	if _, err := unwrapMessage([]byte(eve166UpgradeNotice), "nonce", true); err != ErrE2EUnsupported {
+	if _, err := unwrapMessage([]byte(eve17UpgradeNotice), "nonce", true); err != ErrE2EUnsupported {
 		t.Fatalf("expected ErrE2EUnsupported, got %v", err)
 	}
 }
 
 func TestUnwrapMessageRecognisesAESGCMEnvelope(t *testing.T) {
-	// The shape encryptData produces on EVE 16.6+.
+	// The shape encryptData produces on EVE 17+.
 	data, _ := json.Marshal(map[string]interface{}{
 		"message":    []byte("ciphertext"),
 		"sha256Hash": [32]byte{},
@@ -37,7 +37,7 @@ func TestUnwrapMessageRecognisesAESGCMEnvelope(t *testing.T) {
 	}
 }
 
-// The pre-16.6 scheme (14.5/16.0 LTS) must keep working, and its envelope
+// The pre-17 scheme (16.0 LTS and older) must keep working, and its envelope
 // must not grow the new fields on the wire.
 func TestLegacyEncryptedEnvelopeStillRoundTrips(t *testing.T) {
 	conn, read := newEchoPair(t)

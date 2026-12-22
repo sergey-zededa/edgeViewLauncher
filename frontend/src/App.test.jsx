@@ -3071,10 +3071,10 @@ describe('Device info section', () => {
   });
 });
 
-// The backend returns 409 E2E_UNSUPPORTED when a device runs EVE 16.6+ with
-// "Encrypt Session" on (lf-edge/eve#5573): no client can connect, and the fix
+// The backend returns 409 E2E_UNSUPPORTED when a device runs EVE 17+ with
+// "Encrypt Session" on (EVE never shares the key): no client can connect, and the fix
 // is a policy change on the controller, so the toast has no action.
-describe('End-to-end encryption unsupported (EVE 16.6+)', () => {
+describe('End-to-end encryption unsupported (EVE 17+)', () => {
   const validKey = 'A'.repeat(171);
   const validToken = `ENT1234:${validKey}`;
   const configWithToken = {
@@ -3085,7 +3085,7 @@ describe('End-to-end encryption unsupported (EVE 16.6+)', () => {
     recentDevices: [],
   };
   const node = { id: 'node-1', name: 'E2E-Dev', status: 'online', project: 'proj-1' };
-  const E2E_MSG = 'This device runs EVE 16.6 or newer with "Encrypt Session" enabled. Disable it in the project EdgeView policy.';
+  const E2E_MSG = 'This device runs EVE 17 or newer with "Encrypt Session" enabled. Disable it in the project EdgeView policy.';
   const e2eError = () => Object.assign(new Error(E2E_MSG), { code: 'E2E_UNSUPPORTED' });
   const toast = () => screen.getByTestId('global-status-banner-mock');
 

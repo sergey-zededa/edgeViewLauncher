@@ -665,7 +665,7 @@ func (s *HTTPServer) sendError(w http.ResponseWriter, err error) {
 		return
 	}
 
-	// The device speaks EVE 16.6+'s end-to-end scheme, which no client can
+	// The device speaks EVE 17+'s end-to-end scheme, which no client can
 	// decrypt; only turning encryption off in the project policy helps.
 	if errors.Is(err, session.ErrE2EUnsupported) {
 		w.WriteHeader(http.StatusConflict)

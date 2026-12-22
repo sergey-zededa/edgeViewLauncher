@@ -510,12 +510,13 @@ var (
 	ErrExternalPolicyDenied = errors.New("The target IP is not recognized as an internal EVE-OS address and the device's External Connection Policy is disabled. Enable it using the \"Enable Ext. Policy\" button in the EdgeView Session section, or in the device's EdgeView settings on ZEDEDA Cloud.")
 
 	// ErrE2EUnsupported is returned when the device speaks the AES-GCM
-	// end-to-end scheme EVE introduced in 16.6 (lf-edge/eve 8e4a9c2ca). Its
-	// key is derived from a secret each side generates on its own and never
-	// exchanges, so no client can decrypt it (acknowledged upstream in
-	// lf-edge/eve#5573). Pre-16.6 EVE, incl. the 14.5/16.0 LTS lines, uses
-	// the AES-CFB scheme implemented by sendWrappedMessage/unwrapMessage.
-	ErrE2EUnsupported = errors.New("This device runs EVE 16.6 or newer with EdgeView end-to-end encryption on. That EVE encryption scheme never shares its session key with clients (an open upstream issue, lf-edge/eve#5573), so no EdgeView client can connect while it is on. Turn off \"Encrypt Session\" in the project's EdgeView policy on ZEDEDA Cloud to connect over TLS.")
+	// end-to-end scheme introduced in EVE 17 (lf-edge/eve 8e4a9c2ca). Each side
+	// generates its own random session secret and never exchanges it, so no
+	// client, including the official one, can derive the key; upstream has not
+	// fixed this (lf-edge/eve#5573 only restored plain EdgeView). EVE 16.0 LTS
+	// and older use the AES-CFB scheme implemented by
+	// sendWrappedMessage/unwrapMessage.
+	ErrE2EUnsupported = errors.New("This device runs EVE 17 or newer with EdgeView end-to-end encryption (\"Encrypt Session\") on. EVE does not yet support that mode for any EdgeView client, so connections fail while it is on. Turn off \"Encrypt Session\" in the project's EdgeView policy on ZEDEDA Cloud to connect over TLS.")
 )
 
 // isFatalTunnelErr reports errors that no retry, instance rotation or other
@@ -528,14 +529,14 @@ func isFatalTunnelErr(err error) bool {
 type envelopeMsg struct {
 	Message    []byte   `json:"message"`
 	Sha256Hash [32]byte `json:"sha256Hash"` // MUST be array, not slice!
-	// IV and Cipher are only set by EVE 16.6+ in its AES-GCM scheme; they
+	// IV and Cipher are only set by EVE 17+ in its AES-GCM scheme; they
 	// are parsed to recognise it (see ErrE2EUnsupported) and never sent.
 	IV     []byte `json:"iv,omitempty"`
 	Cipher string `json:"cipher,omitempty"`
 }
 
-// e2eUpgradeNotice is the start of the plain-text reply EVE 16.6+ sends when
-// it receives a message encrypted with the pre-16.6 scheme ("Edgeview
+// e2eUpgradeNotice is the start of the plain-text reply EVE 17+ sends when
+// it receives a message encrypted with the pre-17 scheme ("Edgeview
 // encrypted message missing or invalid IV. Need Edgeview Client version
 // 0.8.8 or higher").
 const e2eUpgradeNotice = "Edgeview encrypted message"
