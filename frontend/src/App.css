@@ -2169,3 +2169,16 @@ body {
     font-size: 10px;
     color: var(--color-warning);
 }
+
+/* Running Applications with nothing to list (used with .service-item) */
+.services-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 20px 12px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    /* Delay appearance so brief loading transitions don't flash it */
+    animation: fadeInDelayed 0.15s ease-out 0.3s both;
+}
