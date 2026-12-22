@@ -1153,6 +1153,75 @@ describe('Search with local cache filtering', () => {
     expect(await screen.findByPlaceholderText('Paste token from ZEDEDA Cloud...')).toBeInTheDocument();
   });
 
+  // Saving a new token must not check it against a backend that still holds the
+  // old one: that re-raised the auth error, which nothing then cleared.
+  it('clears the auth error and reloads the list after a new token is saved', async () => {
+    const clusterWith = (apiToken) => ({
+      baseUrl: 'https://cluster.example',
+      apiToken,
+      clusters: [{ name: 'Prod', baseUrl: 'https://cluster.example', apiToken }],
+      activeCluster: 'Prod',
+      recentDevices: [],
+    });
+    let stored = clusterWith('ent:old-token');
+    let backendToken = stored.apiToken;
+    const dead = () => backendToken === 'ent:old-token';
+    electronAPI.GetSettings.mockImplementation(async () => stored);
+    electronAPI.SecureStorageGetSettings.mockImplementation(async () => stored);
+    electronAPI.SecureStorageSaveSettings.mockImplementation(async (cfg) => { stored = cfg; return { success: true }; });
+    electronAPI.InjectSecureConfig.mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+      backendToken = stored.clusters[0].apiToken;
+    });
+    electronAPI.VerifyToken.mockResolvedValue({ valid: true });
+    electronAPI.GetEnterprise.mockImplementation(async () => {
+      if (dead()) throw Object.assign(new Error('unauthorized'), { code: 'UNAUTHORIZED' });
+      return { name: 'Acme' };
+    });
+    electronAPI.GetDeviceCache.mockImplementation(async () => ({
+      ...makeCache([{ id: 'n1', name: 'Prod-Device', status: 'online', project: 'p1' }]),
+      refreshFailed: dead(),
+      authFailed: dead(),
+    }));
+
+    render(<App />);
+    await screen.findByText(/expired or is invalid/i);
+    fireEvent.click(screen.getAllByText('Update Token')[0]);
+    fireEvent.change(await screen.findByPlaceholderText('Paste token from ZEDEDA Cloud...'), {
+      target: { value: 'ent:new-token' },
+    });
+    fireEvent.click(screen.getByText('Save Changes'));
+
+    await waitFor(() => expect(backendToken).toBe('ent:new-token'));
+    // Let the save's follow-up calls settle, then close Settings (the banner is hidden while it's open).
+    await screen.findByText('Saved!');
+    await act(() => new Promise((r) => setTimeout(r, 100)));
+    fireEvent.click(document.querySelector('.close-btn'));
+    await waitFor(() => expect(screen.queryByText(/expired or is invalid/i)).not.toBeInTheDocument());
+    // Reloaded right away, not at the next 15 s poll.
+    await waitFor(() => expect(screen.queryByTestId('stale-list-note')).not.toBeInTheDocument());
+  });
+
+  it('clears the auth error once a later list refresh succeeds', async () => {
+    let dead = true;
+    electronAPI.GetDeviceCache.mockImplementation(async () => ({
+      ...makeCache([{ id: 'n1', name: 'Prod-Device', status: 'online', project: 'p1' }]),
+      // Newer than the moment the error was raised, as a fresh refresh is.
+      updatedAt: new Date(Date.now() + (dead ? -60000 : 1000)).toISOString(),
+      isRefreshing: true, // keeps the poll at 2 s
+      refreshFailed: dead,
+      authFailed: dead,
+    }));
+
+    render(<App />);
+    expect(await screen.findByText(/expired or is invalid/i)).toBeInTheDocument();
+    dead = false;
+    await waitFor(
+      () => expect(screen.queryByText(/expired or is invalid/i)).not.toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+  }, 10000);
+
   it('marks the list as cached, without the auth banner, when a refresh failed for another reason', async () => {
     electronAPI.GetDeviceCache.mockResolvedValue({
       ...makeCache([{ id: 'n1', name: 'Prod-Device', status: 'online', project: 'p1' }]),

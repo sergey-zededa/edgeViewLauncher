@@ -464,7 +464,9 @@ function App() {
   // on any fresh user-initiated 401 (handleAuthError), so the banner reappears on the
   // next real failure rather than being dismissed forever.
   const [authErrorDismissed, setAuthErrorDismissed] = useState(false);
+  const authErrorAtRef = useRef(0); // when authError was raised; 0 while clear
   useEffect(() => {
+    authErrorAtRef.current = authError ? Date.now() : 0;
     if (!authError) setAuthErrorDismissed(false);
   }, [authError]);
   const [deviceCache, setDeviceCache] = useState(null); // { devices, projects, updatedAt, isRefreshing }
@@ -1316,6 +1318,10 @@ function App() {
         // The backend's own refresh was rejected (after its cold-start
         // retries): the list is the disk copy and the token is dead.
         if (data.authFailed) setAuthError(true);
+        // A list refreshed after the error was raised proves the token works
+        // again (a cached list alone would not: its timestamp is older).
+        else if (!data.refreshFailed && authErrorAtRef.current
+          && Date.parse(data.updatedAt) > authErrorAtRef.current) setAuthError(false);
         if (!cacheLoaded && (data.devices?.length > 0 || !data.isRefreshing)) {
           setCacheLoaded(true);
         }
@@ -3727,8 +3733,9 @@ Do you want to try connecting anyway?`)) {
 
       // Keep the Go backend's in-memory config in sync with disk so any
       // subsequent /api/settings GET returns up-to-date data instead of
-      // stale state frozen at last inject.
-      InjectSecureConfig().catch(err => console.error('Failed to inject config after save:', err));
+      // stale state frozen at last inject. Awaited: the checks below would
+      // otherwise run against the old token and raise the auth error again.
+      await InjectSecureConfig().catch(err => console.error('Failed to inject config after save:', err));
 
       const settings = await SecureStorageGetSettings();
       if (settings) {
@@ -3744,6 +3751,13 @@ Do you want to try connecting anyway?`)) {
         // Test the token by trying to load user info
         const active = newConfig.clusters.find(c => c.name === newConfig.activeCluster);
 
+        // The auth error belongs to the credentials just replaced; the checks
+        // below raise it again if the new ones are rejected too.
+        const previous = config.clusters.find(c => c.name === config.activeCluster);
+        if (active && (active.apiToken !== previous?.apiToken || active.baseUrl !== previous?.baseUrl)) {
+          setAuthError(false);
+        }
+
         // Clear state before reloading to prevent stale data
         setDeviceCache(null);
         setCacheLoaded(false);
@@ -3755,6 +3769,21 @@ Do you want to try connecting anyway?`)) {
         // Refresh global active user info if we changed the active cluster
         if (newConfig.activeCluster === activeToSave) {
           loadUserInfo().catch(console.error);
+        }
+
+        // Reload the list now instead of at the next poll, which only restarts
+        // by itself when the active cluster's name changes.
+        if (newConfig.activeCluster === config.activeCluster) {
+          GetDeviceCache().then(data => {
+            if (!data || activeClusterRef.current !== newConfig.activeCluster) return;
+            setDeviceCache(data);
+            setCacheLoaded(true);
+            setLoading(false);
+            const map = {};
+            (data.projects || []).forEach(p => { map[p.id] = p.name; });
+            setProjects(map);
+            projectsLoadedRef.current = true;
+          }).catch(err => console.error('Failed to fetch cache after save:', err));
         }
 
         if (active && active.apiToken) {
