@@ -7,6 +7,7 @@ import Tooltip from './components/Tooltip';
 import DeviceInfoPanel, { AppUsage, formatWorkloadUsage, formatDuration } from './components/DeviceInfoPanel';
 import useDeviceInfo from './useDeviceInfo';
 import About from './components/About';
+import SshSetupPrompt from './components/SshSetupPrompt';
 import UpdateBanner from './components/UpdateBanner';
 import GlobalStatusBanner from './components/GlobalStatusBanner';
 import Modal from './components/Modal';
@@ -670,6 +671,10 @@ function App() {
 
   // SSH quick-connect popover state
   const [sshPopover, setSshPopover] = useState(null);
+  // SSH setup popover ('terminal' or a management IP), and the node whose SSH
+  // key was just pushed and is still being applied by the device.
+  const [sshSetupPrompt, setSshSetupPrompt] = useState(null);
+  const [sshApplyingFor, setSshApplyingFor] = useState(null);
   const [shellPrompt, setShellPrompt] = useState(null); // { containerName: string, username: string }
 
   // Helper for starting container shell
@@ -1501,6 +1506,16 @@ function App() {
     ? sshStatus.cloudSession !== 'ended'
     : parseInt(sshStatus?.expiry, 10) * 1000 > Date.now());
   const isDeviceOnline = isInteractive(selectedNode?.status);
+  // SSH is usable except that this launcher's key isn't installed yet ("disabled":
+  // no keys on the device, "mismatch": only other keys). Only then do the
+  // terminal button and management-IP badges offer to fix it in place; with the
+  // device offline or no session the other blocker comes first.
+  const sshNeedsSetup = !!sshStatus && (sshStatus.status === 'disabled' || sshStatus.status === 'mismatch')
+    && isDeviceOnline && isSessionConnected;
+  const sshApplying = !!selectedNode && sshApplyingFor === selectedNode.id;
+  const sshSetupTitle = sshStatus?.status === 'mismatch'
+    ? "This launcher's SSH key isn't on the device. Click to add it."
+    : "SSH isn't enabled on this device. Click to enable it.";
 
   // Device info (EVE version, uptime, resources, per-app CPU/memory): one
   // fetch + 60s poll per open device, shared by the Device section and the
@@ -2164,6 +2179,7 @@ function App() {
 
   useEffect(() => {
     const handleClickOutside = (event) => {
+      if (!event.target.closest?.('[data-ssh-setup]')) setSshSetupPrompt(null);
       if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
         setShowTerminalMenu(false);
         setShowVncMenu(false);
@@ -2650,6 +2666,10 @@ Do you want to try connecting anyway?`)) {
       await SetupSSH(selectedNode.id);
       setAuthError(false); // authenticated write succeeded → token is valid
       setLastSSHUpdate(Date.now()); // Record update time
+      // The cloud config reads "enabled" at once; the device needs ~90 s to apply it.
+      const applyingNode = selectedNode.id;
+      setSshApplyingFor(applyingNode);
+      setTimeout(() => setSshApplyingFor((cur) => (cur === applyingNode ? null : cur)), 90000);
       addLog("SSH key pushed to cloud successfully", 'success');
 
       // Warn about propagation delay
@@ -2690,6 +2710,7 @@ Do you want to try connecting anyway?`)) {
     try {
       await DisableSSH(selectedNode.id);
       setAuthError(false); // authenticated write succeeded → token is valid
+      setSshApplyingFor(null);
       addLog("SSH access disabled successfully", 'success');
       loadSSHStatus(selectedNode.id);
     } catch (err) {
@@ -5002,32 +5023,50 @@ Do you want to try connecting anyway?`)) {
                             </button>
                         </div>
                       )}
-                      <div className="split-btn-container" ref={dropdownRef}>
+                      <div className="split-btn-container" ref={dropdownRef} data-ssh-setup>
                         <button
-                          className={`connect-btn secondary split-main`}
-                          onClick={() => setShowTerminalMenu(!showTerminalMenu)}
-                          disabled={!sshStatus || sshStatus.status !== 'enabled' || !isSessionConnected || !isDeviceOnline}
+                          className={`connect-btn secondary split-main${sshNeedsSetup ? ' needs-setup' : ''}`}
+                          onClick={sshNeedsSetup
+                            ? () => setSshSetupPrompt((p) => (p === 'terminal' ? null : 'terminal'))
+                            : () => setShowTerminalMenu(!showTerminalMenu)}
+                          disabled={!sshNeedsSetup && (!sshStatus || sshStatus.status !== 'enabled' || !isSessionConnected || !isDeviceOnline)}
                           title={!isDeviceOnline
                             ? "Device is offline"
+                            : sshNeedsSetup
+                            ? sshSetupTitle
                             : (!sshStatus || sshStatus.status !== 'enabled')
                             ? "SSH must be enabled first"
                             : !isSessionConnected
                               ? "Session is not connected"
-                              : "Open SSH Terminal"}
+                              : sshApplying
+                                ? "Waiting for the device to apply the SSH key (up to ~90 s)"
+                                : "Open SSH Terminal"}
                           style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 12px', fontSize: '12px' }}
                         >
                           <Terminal size={16} />
                           <img src={eveOsIcon} alt="EVE-OS" style={{ height: '14px', width: 'auto', filter: theme === 'dark' ? 'brightness(0) invert(1)' : 'none', opacity: theme === 'dark' ? 0.9 : 1 }} />
                           EVE-OS SSH Terminal
+                          {sshApplying && !sshNeedsSetup && <span className="ssh-applying">Applying…</span>}
                         </button>
                         <button
-                          className={`connect-btn secondary split-arrow`}
-                          onClick={() => setShowTerminalMenu(!showTerminalMenu)}
-                          disabled={!sshStatus || sshStatus.status !== 'enabled' || !isSessionConnected || !isDeviceOnline}
+                          className={`connect-btn secondary split-arrow${sshNeedsSetup ? ' needs-setup' : ''}`}
+                          onClick={sshNeedsSetup
+                            ? () => setSshSetupPrompt((p) => (p === 'terminal' ? null : 'terminal'))
+                            : () => setShowTerminalMenu(!showTerminalMenu)}
+                          disabled={!sshNeedsSetup && (!sshStatus || sshStatus.status !== 'enabled' || !isSessionConnected || !isDeviceOnline)}
+                          title={sshNeedsSetup ? sshSetupTitle : undefined}
                           style={{ padding: '6px 8px' }}
                         >
                           <ChevronDown size={14} />
                         </button>
+                        {sshSetupPrompt === 'terminal' && sshNeedsSetup && (
+                          <SshSetupPrompt
+                            status={sshStatus.status}
+                            busy={loadingSSH}
+                            onClose={() => setSshSetupPrompt(null)}
+                            onConfirm={() => { setSshSetupPrompt(null); handleSetupSSH(); }}
+                          />
+                        )}
                         {showTerminalMenu && (
                         <div className="dropdown-menu">
                           <div className="dropdown-item" onClick={() => startSession(selectedNode.id, true)} style={{
@@ -5153,18 +5192,24 @@ Do you want to try connecting anyway?`)) {
                                 ? 'EdgeView session is not active'
                                 : '';
                           const renderBadge = (ip, i) => (
-                            <Copyable key={i} text={ip}>
+                            <span key={i} data-ssh-setup style={{ position: 'relative', display: 'inline-flex' }}>
+                            <Copyable text={ip}>
                               <button
                                 className="quick-tunnel-btn"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (!canSshThisIp || !!tunnelLoading) return;
+                                  if (!!tunnelLoading) return;
+                                  if (sshNeedsSetup) {
+                                    setSshSetupPrompt((p) => (p === ip ? null : ip));
+                                    return;
+                                  }
+                                  if (!canSshThisIp) return;
                                   startSession(selectedNode.id, true, ip);
                                 }}
-                                disabled={!canSshThisIp || !!tunnelLoading}
+                                disabled={(!canSshThisIp && !sshNeedsSetup) || !!tunnelLoading}
                                 title={canSshThisIp
                                   ? `SSH to EVE-OS via ${ip}`
-                                  : sshDisabledReason}
+                                  : sshNeedsSetup ? sshSetupTitle : sshDisabledReason}
                                 style={{
                                   backgroundColor: 'var(--bg-tertiary, rgba(255, 255, 255, 0.08))',
                                   padding: '3px 10px',
@@ -5174,7 +5219,8 @@ Do you want to try connecting anyway?`)) {
                                   whiteSpace: 'nowrap',
                                   border: '1px solid var(--border-subtle, rgba(255, 255, 255, 0.06))',
                                   color: 'inherit',
-                                  cursor: canSshThisIp ? 'pointer' : 'not-allowed',
+                                  cursor: (canSshThisIp || sshNeedsSetup) ? 'pointer' : 'not-allowed',
+                                  opacity: (!canSshThisIp && sshNeedsSetup) ? 0.6 : undefined,
                                   display: 'inline-flex',
                                   alignItems: 'center',
                                   gap: '6px',
@@ -5184,6 +5230,15 @@ Do you want to try connecting anyway?`)) {
                                 {ip}
                               </button>
                             </Copyable>
+                            {sshSetupPrompt === ip && sshNeedsSetup && (
+                              <SshSetupPrompt
+                                status={sshStatus.status}
+                                busy={loadingSSH}
+                                onClose={() => setSshSetupPrompt(null)}
+                                onConfirm={() => { setSshSetupPrompt(null); handleSetupSSH(); }}
+                              />
+                            )}
+                            </span>
                           );
                           return (
                             <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle, rgba(255, 255, 255, 0.05))' }}>
@@ -5297,13 +5352,17 @@ Do you want to try connecting anyway?`)) {
                     <div className="config-row" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'space-between' }}>
 
                       {/* SSH Control */}
-                      <Tooltip text="Enable SSH access to the EVE-OS shell via EdgeView tunnel." helpUrl="https://help.zededa.com/hc/en-us/articles/39473586111003-Edge-View-Overview#h_01K2NBYMH255X6QMJHP079XVXQ" simple>
+                      <Tooltip text={sshStatus.status === 'mismatch'
+                        ? "SSH is enabled on this device, but this launcher's key isn't one of the authorized keys. Click to add it; existing keys are kept."
+                        : sshStatus.status === 'enabled'
+                          ? "SSH access to the EVE-OS shell via EdgeView tunnel is enabled for this launcher."
+                          : "SSH access isn't set up on this device. Click to install this launcher's key and enable SSH."} helpUrl="https://help.zededa.com/hc/en-us/articles/39473586111003-Edge-View-Overview#h_01K2NBYMH255X6QMJHP079XVXQ" simple>
                       <div
                         className={`config-chip ${sshStatus.status === 'enabled' ? 'enabled' : sshStatus.status === 'mismatch' ? 'warning' : 'disabled'}`}
                         onClick={sshStatus.status === 'enabled' ? handleDisableSSH : handleSetupSSH}
                         title={!isDeviceOnline
-                          ? (sshStatus.status === 'enabled' ? "SSH Enabled - Click to Disable (applies when device reconnects)" : sshStatus.status === 'mismatch' ? "Key Mismatch - Click to Fix (applies when device reconnects)" : "SSH Disabled - Click to Enable (applies when device reconnects)")
-                          : sshStatus.status === 'enabled' ? "SSH Enabled - Click to Disable" : sshStatus.status === 'mismatch' ? "Key Mismatch - Click to Fix" : "SSH Disabled - Click to Enable"}
+                          ? (sshStatus.status === 'enabled' ? "SSH Enabled - Click to Disable (applies when device reconnects)" : sshStatus.status === 'mismatch' ? "Key Not Installed - Click to Add Key (applies when device reconnects)" : "SSH Off - Click to Enable (applies when device reconnects)")
+                          : sshStatus.status === 'enabled' ? "SSH Enabled - Click to Disable" : sshStatus.status === 'mismatch' ? "Key Not Installed - Click to Add Key" : "SSH Off - Click to Enable"}
                         style={{
                           display: 'flex', alignItems: 'center', padding: '4px 12px', borderRadius: '9999px',
                           fontSize: '12px', fontWeight: '500', cursor: 'pointer', transition: 'all 0.2s',
@@ -5315,7 +5374,7 @@ Do you want to try connecting anyway?`)) {
                         {sshStatus.status === 'enabled' ? <Unlock size={13} style={{ marginRight: '6px' }} /> :
                           sshStatus.status === 'mismatch' ? <AlertTriangle size={13} style={{ marginRight: '6px' }} /> :
                             <Lock size={13} style={{ marginRight: '6px' }} />}
-                        {sshStatus.status === 'enabled' ? 'SSH Enabled' : sshStatus.status === 'mismatch' ? 'SSH Key Mismatch' : 'Enable SSH'}
+                        {sshStatus.status === 'enabled' ? 'SSH Enabled' : sshStatus.status === 'mismatch' ? 'Key Not Installed' : 'SSH Off'}
                       </div>
                       </Tooltip>
 
