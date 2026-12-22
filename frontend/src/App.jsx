@@ -6429,7 +6429,9 @@ Do you want to try connecting anyway?`)) {
                             </div>
                           ))
                         ) : (
-                          <div className="empty-state">
+                          // Same card as an app row, so the section keeps its shape.
+                          <div className="service-item services-empty" data-testid="services-empty">
+                            <Layers size={16} />
                             {isUnauthorized
                               ? 'Unavailable while the API token is expired'
                               : 'No apps found'}
